@@ -242,7 +242,15 @@ def sync_once(mode: str, force: bool, export_sql_dir: str | None, logger: loggin
 
     conn = init_state_db()
     prev_hash = get_kv(conn, "source_hash")
-    if not force and not export_sql_dir and prev_hash == source_hash:
+    remote_total = 0
+    if cfg["worker_url"]:
+        try:
+            remote_meta = get_json(f"{cfg['worker_url']}/api/meta")
+            remote_total = int(remote_meta.get("metadata", {}).get("total_rows", "0") or "0")
+        except Exception:
+            remote_total = -1
+
+    if not force and not export_sql_dir and prev_hash == source_hash and remote_total > 0:
         logger.info("ข้อมูลเป็นปัจจุบันแล้ว (ไฟล์ Excel ยังไม่มีการเปลี่ยนแปลง)")
         conn.close()
         return
@@ -272,8 +280,9 @@ def sync_once(mode: str, force: bool, export_sql_dir: str | None, logger: loggin
         conn.close()
         raise RuntimeError("กรุณาตั้งค่า worker_url และ sync_api_key ใน sync/config.json ก่อนเริ่ม Sync")
 
-    remote_meta = get_json(f"{worker_url}/api/meta")
-    remote_total = int(remote_meta.get("metadata", {}).get("total_rows", "0") or "0")
+    if remote_total <= 0:
+        remote_meta = get_json(f"{worker_url}/api/meta")
+        remote_total = int(remote_meta.get("metadata", {}).get("total_rows", "0") or "0")
 
     old_uids = {row[0] for row in conn.execute("SELECT row_uid FROM synced_uids").fetchall()}
     new_uid_map = {r["row_uid"]: r for r in rows}
@@ -299,13 +308,44 @@ def sync_once(mode: str, force: bool, export_sql_dir: str | None, logger: loggin
             post_json(f"{worker_url}/api/sync/chunk", api_key, {"rows": batch})
             if (i // CHUNK + 1) % 25 == 0 or i + CHUNK >= len(rows):
                 logger.info("  อัปโหลดแล้ว %d / %d แถว", min(i + CHUNK, len(rows)), len(rows))
-        logger.info("กำลังสลับข้อมูลและสร้าง Summary + FTS5 Index...")
+
+        logger.info("กำลังสลับข้อมูลจากตารางพักเข้าสู่ตารางหลักทีละช่วง...")
+        swap_info = post_json(f"{worker_url}/api/sync/swap-start", api_key, {}, retries=1)
+        min_id = int(swap_info["minId"])
+        max_id = int(swap_info["maxId"])
+        SWAP_STEP = 10000
+        for start_id in range(min_id, max_id + 1, SWAP_STEP):
+            end_id = min(start_id + SWAP_STEP - 1, max_id)
+            post_json(
+                f"{worker_url}/api/sync/swap-range",
+                api_key,
+                {"startId": start_id, "endId": end_id},
+            )
         post_json(
-            f"{worker_url}/api/sync/commit",
+            f"{worker_url}/api/sync/swap-finish",
             api_key,
-            {"reportAsOf": report_as_of, "sourceHash": source_hash, "skipFts": True},
+            {"reportAsOf": report_as_of, "sourceHash": source_hash},
         )
-        post_json(f"{worker_url}/api/sync/rebuild", api_key, {"mode": "fts"})
+
+        logger.info("กำลังสร้าง Summary และ FTS5 Search Index...")
+        post_json(f"{worker_url}/api/sync/rebuild", api_key, {"mode": "customers"})
+        post_json(
+            f"{worker_url}/api/sync/rebuild",
+            api_key,
+            {"mode": "options", "reportAsOf": report_as_of, "sourceHash": source_hash},
+        )
+        fts_info = post_json(f"{worker_url}/api/sync/fts-start", api_key, {})
+        fts_min = int(fts_info["minId"])
+        fts_max = int(fts_info["maxId"])
+        if fts_info.get("cnt", 0) > 0:
+            FTS_STEP = 20000
+            for start_id in range(fts_min, fts_max + 1, FTS_STEP):
+                end_id = min(start_id + FTS_STEP - 1, fts_max)
+                post_json(
+                    f"{worker_url}/api/sync/fts-range",
+                    api_key,
+                    {"startId": start_id, "endId": end_id},
+                )
     else:
         if total_changes == 0:
             logger.info("เนื้อหาใน Sheet 'รวม ขส. ขภ.' ไม่เปลี่ยนแปลง (อัปเดตเฉพาะ Hash)")

@@ -129,10 +129,7 @@ async function insertRowsBatched(
   }
 }
 
-export async function rebuildSummaryTables(
-  db: D1Database,
-  metadata?: { reportAsOf?: string; sourceHash?: string }
-): Promise<{ totalRows: number; totalQty: number; totalAmount: number }> {
+export async function rebuildCustomersSummary(db: D1Database): Promise<void> {
   await db.batch([
     db.prepare('DELETE FROM customers_summary'),
     db.prepare(`
@@ -159,6 +156,14 @@ export async function rebuildSummaryTables(
       WHERE customer_code IS NOT NULL AND customer_code != ''
       GROUP BY customer_code
     `),
+  ]);
+}
+
+export async function rebuildFilterOptionsAndMeta(
+  db: D1Database,
+  metadata?: { reportAsOf?: string; sourceHash?: string }
+): Promise<{ totalRows: number; totalQty: number; totalAmount: number }> {
+  await db.batch([
     db.prepare('DELETE FROM filter_options'),
     db.prepare(`
       INSERT INTO filter_options (option_type, option_value, option_label, row_count)
@@ -239,6 +244,14 @@ export async function rebuildSummaryTables(
   return { totalRows, totalQty, totalAmount };
 }
 
+export async function rebuildSummaryTables(
+  db: D1Database,
+  metadata?: { reportAsOf?: string; sourceHash?: string }
+): Promise<{ totalRows: number; totalQty: number; totalAmount: number }> {
+  await rebuildCustomersSummary(db);
+  return rebuildFilterOptionsAndMeta(db, metadata);
+}
+
 export async function rebuildFtsIndex(db: D1Database): Promise<void> {
   await db.prepare("INSERT INTO deposits_fts(deposits_fts) VALUES('rebuild')").run();
 }
@@ -259,11 +272,77 @@ export async function handleStagingChunk(c: Context<{ Bindings: Env }>) {
   return c.json({ ok: true, inserted: body.rows.length });
 }
 
+export async function handleSwapStart(c: Context<{ Bindings: Env }>) {
+  const stagingInfo = await c.env.DB.prepare(
+    'SELECT COUNT(*) AS cnt, COALESCE(MIN(id), 0) AS minId, COALESCE(MAX(id), 0) AS maxId FROM deposits_staging'
+  ).first<{ cnt: number; minId: number; maxId: number }>();
+
+  const cnt = stagingInfo?.cnt ?? 0;
+  if (cnt === 0) {
+    return c.json({ error: 'deposits_staging is empty; refusing to clear deposits' }, 409);
+  }
+
+  await c.env.DB.prepare('DELETE FROM deposits').run();
+  return c.json({
+    ok: true,
+    cnt,
+    minId: stagingInfo?.minId ?? 0,
+    maxId: stagingInfo?.maxId ?? 0,
+  });
+}
+
+export async function handleSwapRange(c: Context<{ Bindings: Env }>) {
+  const body = await c.req.json<{ startId: number; endId: number }>();
+  const res = await c.env.DB.prepare(
+    `INSERT OR IGNORE INTO deposits (${COL_LIST_SQL})
+     SELECT ${COL_LIST_SQL} FROM deposits_staging WHERE id >= ? AND id <= ?`
+  )
+    .bind(body.startId, body.endId)
+    .run();
+  return c.json({ ok: true, changes: res.meta.changes ?? 0 });
+}
+
+export async function handleSwapFinish(c: Context<{ Bindings: Env }>) {
+  const body = await c.req
+    .json<{ reportAsOf?: string; sourceHash?: string }>()
+    .catch(() => ({} as { reportAsOf?: string; sourceHash?: string }));
+
+  await c.env.DB.prepare('DELETE FROM deposits_staging').run();
+  const countRow = await c.env.DB.prepare('SELECT COUNT(*) AS cnt FROM deposits').first<{ cnt: number }>();
+  const totalRows = countRow?.cnt ?? 0;
+
+  await c.env.DB.prepare(
+    `INSERT INTO sync_logs (sync_type, status, report_as_of, source_hash, total_rows, inserted_rows, deleted_rows, duration_ms, message)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      'full_staging',
+      'success',
+      body.reportAsOf ?? null,
+      body.sourceHash ?? null,
+      totalRows,
+      totalRows,
+      0,
+      0,
+      'Chunked staging swap completed'
+    )
+    .run();
+
+  return c.json({ ok: true, totalRows });
+}
+
 export async function handleStagingCommit(c: Context<{ Bindings: Env }>) {
   const start = Date.now();
   const body = await c.req
     .json<{ reportAsOf?: string; sourceHash?: string; skipFts?: boolean }>()
     .catch(() => ({} as { reportAsOf?: string; sourceHash?: string; skipFts?: boolean }));
+
+  const stagingInfo = await c.env.DB.prepare('SELECT COUNT(*) AS cnt FROM deposits_staging').first<{
+    cnt: number;
+  }>();
+  if ((stagingInfo?.cnt ?? 0) === 0) {
+    return c.json({ error: 'deposits_staging is empty; refusing to overwrite deposits' }, 409);
+  }
 
   await c.env.DB.batch([
     c.env.DB.prepare('DELETE FROM deposits'),
@@ -301,11 +380,55 @@ export async function handleStagingCommit(c: Context<{ Bindings: Env }>) {
   return c.json({ ok: true, ...summary, durationMs });
 }
 
+export async function handleFtsStart(c: Context<{ Bindings: Env }>) {
+  await c.env.DB.prepare("INSERT INTO deposits_fts(deposits_fts) VALUES('delete-all')").run();
+  const bounds = await c.env.DB.prepare(
+    'SELECT COUNT(*) AS cnt, COALESCE(MIN(id), 0) AS minId, COALESCE(MAX(id), 0) AS maxId FROM deposits'
+  ).first<{ cnt: number; minId: number; maxId: number }>();
+
+  return c.json({
+    ok: true,
+    cnt: bounds?.cnt ?? 0,
+    minId: bounds?.minId ?? 0,
+    maxId: bounds?.maxId ?? 0,
+  });
+}
+
+export async function handleFtsRange(c: Context<{ Bindings: Env }>) {
+  const body = await c.req.json<{ startId: number; endId: number }>();
+  const res = await c.env.DB.prepare(
+    `INSERT INTO deposits_fts (
+       rowid, customer_code, customer_name, document_number, sale_order,
+       mat_doc_new, billing_number_new, reference_key_3, clrng_doc,
+       description, remark, sales_area, return_ref, year
+     )
+     SELECT id, customer_code, customer_name, document_number, sale_order,
+            mat_doc_new, billing_number_new, reference_key_3, clrng_doc,
+            description, remark, sales_area, return_ref, year
+     FROM deposits WHERE id >= ? AND id <= ?`
+  )
+    .bind(body.startId, body.endId)
+    .run();
+
+  return c.json({ ok: true, changes: res.meta.changes ?? 0 });
+}
+
 export async function handleRebuildIndex(c: Context<{ Bindings: Env }>) {
   const start = Date.now();
   const body = await c.req
-    .json<{ reportAsOf?: string; sourceHash?: string; mode?: 'all' | 'summary' | 'fts' }>()
-    .catch(() => ({} as { reportAsOf?: string; sourceHash?: string; mode?: 'all' | 'summary' | 'fts' }));
+    .json<{
+      reportAsOf?: string;
+      sourceHash?: string;
+      mode?: 'all' | 'summary' | 'customers' | 'options' | 'fts';
+    }>()
+    .catch(
+      () =>
+        ({} as {
+          reportAsOf?: string;
+          sourceHash?: string;
+          mode?: 'all' | 'summary' | 'customers' | 'options' | 'fts';
+        })
+    );
 
   const mode = body.mode ?? 'all';
   let summary: { totalRows: number; totalQty: number; totalAmount: number } | undefined;
@@ -315,7 +438,15 @@ export async function handleRebuildIndex(c: Context<{ Bindings: Env }>) {
       reportAsOf: body.reportAsOf,
       sourceHash: body.sourceHash,
     });
+  } else if (mode === 'customers') {
+    await rebuildCustomersSummary(c.env.DB);
+  } else if (mode === 'options') {
+    summary = await rebuildFilterOptionsAndMeta(c.env.DB, {
+      reportAsOf: body.reportAsOf,
+      sourceHash: body.sourceHash,
+    });
   }
+
   if (mode === 'all' || mode === 'fts') {
     await rebuildFtsIndex(c.env.DB);
   }

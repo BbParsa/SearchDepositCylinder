@@ -2,10 +2,15 @@ import { Hono } from 'hono';
 import { buildWhereClause, hasActiveFilters, resolveSortClause } from './search';
 import {
   handleDiffSync,
+  handleFtsRange,
+  handleFtsStart,
   handleRebuildIndex,
   handleStagingBegin,
   handleStagingChunk,
   handleStagingCommit,
+  handleSwapFinish,
+  handleSwapRange,
+  handleSwapStart,
   verifySyncAuth,
 } from './sync';
 import type { DepositFilterParams, DepositRow, Env } from './types';
@@ -349,6 +354,11 @@ app.use('/api/sync/*', async (c, next) => {
 
 app.post('/api/sync/begin', handleStagingBegin);
 app.post('/api/sync/chunk', handleStagingChunk);
+app.post('/api/sync/swap-start', handleSwapStart);
+app.post('/api/sync/swap-range', handleSwapRange);
+app.post('/api/sync/swap-finish', handleSwapFinish);
+app.post('/api/sync/fts-start', handleFtsStart);
+app.post('/api/sync/fts-range', handleFtsRange);
 app.post('/api/sync/commit', handleStagingCommit);
 app.post('/api/sync/rebuild', handleRebuildIndex);
 app.post('/api/sync/diff', handleDiffSync);
