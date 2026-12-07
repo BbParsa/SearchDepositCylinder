@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "search-deposit-cylinder",
+  "main": "worker/src/index.ts",
+  "compatibility_date": "2025-11-01",
+  "observability": {
+    "enabled": true
+  },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "searchdepositcylinder-db",
+      "database_id": "466b9d2f-f7d4-4d77-9093-c46b9f0fe14e",
+      "migrations_dir": "db/migrations"
+    }
+  ]
+}

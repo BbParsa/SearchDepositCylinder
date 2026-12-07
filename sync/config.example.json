@@ -1,0 +1,5 @@
+{
+  "worker_url": "https://search-deposit-cylinder.<your-subdomain>.workers.dev",
+  "sync_api_key": "REPLACE_WITH_YOUR_SYNC_API_KEY",
+  "excel_path": "D:\\OneDrive - PTTOR\\งาน_กห.ตหธ\\โครงการคืนถังทำลาย\\แบบฟอร์มโครงการคืนถังทำลายต่างๆ\\รายงานเงินมัดจำถังก๊าซรวม ขส.ขภ.xlsx"
+}
