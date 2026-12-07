@@ -74,6 +74,7 @@ def post_json(
     headers = {
         "Content-Type": "application/json; charset=utf-8",
         "Authorization": f"Bearer {api_key}",
+        "User-Agent": "Mozilla/5.0 SearchDepositCylinder-Sync/1.0",
     }
     is_local = url.startswith("http://127.0.0.1") or url.startswith("http://localhost")
     opener = (
