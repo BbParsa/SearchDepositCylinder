@@ -67,6 +67,29 @@ def set_kv(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", (key, value))
 
 
+def get_json(
+    url: str, retries: int = 3, timeout: int = 30
+) -> dict[str, Any]:
+    headers = {"User-Agent": "Mozilla/5.0 SearchDepositCylinder-Sync/1.0"}
+    is_local = url.startswith("http://127.0.0.1") or url.startswith("http://localhost")
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        if is_local
+        else urllib.request.build_opener()
+    )
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+            last_err = exc
+            if attempt < retries:
+                time.sleep(1.5 * attempt)
+    raise RuntimeError(f"ไม่สามารถดึงสถานะจาก Worker ได้ ({url}): {last_err}")
+
+
 def post_json(
     url: str, api_key: str, payload: dict[str, Any], retries: int = 4, timeout: int = 120
 ) -> dict[str, Any]:
@@ -239,10 +262,6 @@ def sync_once(mode: str, force: bool, export_sql_dir: str | None, logger: loggin
 
     if export_sql_dir:
         files = export_seed_sql(rows, report_as_of, source_hash, export_sql_dir)
-        conn.execute("DELETE FROM synced_uids")
-        conn.executemany("INSERT INTO synced_uids (row_uid) VALUES (?)", [(r["row_uid"],) for r in rows])
-        set_kv(conn, "source_hash", source_hash)
-        conn.commit()
         conn.close()
         logger.info("สร้างไฟล์ SQL สำหรับ Seed จำนวน %d ไฟล์ไว้ที่ %s", len(files), export_sql_dir)
         return
@@ -252,6 +271,9 @@ def sync_once(mode: str, force: bool, export_sql_dir: str | None, logger: loggin
     if not worker_url or not api_key:
         conn.close()
         raise RuntimeError("กรุณาตั้งค่า worker_url และ sync_api_key ใน sync/config.json ก่อนเริ่ม Sync")
+
+    remote_meta = get_json(f"{worker_url}/api/meta")
+    remote_total = int(remote_meta.get("metadata", {}).get("total_rows", "0") or "0")
 
     old_uids = {row[0] for row in conn.execute("SELECT row_uid FROM synced_uids").fetchall()}
     new_uid_map = {r["row_uid"]: r for r in rows}
@@ -263,6 +285,7 @@ def sync_once(mode: str, force: bool, export_sql_dir: str | None, logger: loggin
     total_changes = len(delete_uids) + len(upsert_rows)
     use_full_staging = (
         mode == "full"
+        or remote_total == 0
         or len(old_uids) == 0
         or total_changes > max(5000, int(len(rows) * 0.25))
     )
