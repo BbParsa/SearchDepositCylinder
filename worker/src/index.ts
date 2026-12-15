@@ -1,5 +1,10 @@
 import { Hono } from 'hono';
-import { buildWhereClause, hasActiveFilters, resolveSortClause } from './search';
+import {
+  buildWhereClause,
+  hasActiveFilters,
+  resolveSortClause,
+  tryFastSummaryLookup,
+} from './search';
 import {
   handleDiffSync,
   handleFtsRange,
@@ -87,11 +92,15 @@ app.get('/api/meta', async (c) => {
     metadata[row.key] = row.value;
   }
 
-  return c.json({
-    options,
-    metadata,
-    recentLogs: logsRes.results ?? [],
-  });
+  return c.json(
+    {
+      options,
+      metadata,
+      recentLogs: logsRes.results ?? [],
+    },
+    200,
+    { 'Cache-Control': 'public, max-age=30' }
+  );
 });
 
 app.get('/api/customers', async (c) => {
@@ -143,7 +152,11 @@ app.get('/api/customers', async (c) => {
     .bind(...bindings, limit)
     .all();
 
-  return c.json({ customers: res.results ?? [] });
+  return c.json(
+    { customers: res.results ?? [] },
+    200,
+    { 'Cache-Control': 'public, max-age=30' }
+  );
 });
 
 app.get('/api/deposits', async (c) => {
@@ -195,6 +208,21 @@ app.get('/api/deposits', async (c) => {
         totalPages: Math.max(1, Math.ceil(totals.count / limit)),
       },
       summary: totals,
+    });
+  }
+
+  const fastSummary = await tryFastSummaryLookup(c.env.DB, params);
+  if (fastSummary) {
+    const rowsRes = await rowsPromise;
+    return c.json({
+      rows: rowsRes.results ?? [],
+      pagination: {
+        page,
+        limit,
+        total: fastSummary.count,
+        totalPages: Math.max(1, Math.ceil(fastSummary.count / limit)),
+      },
+      summary: fastSummary,
     });
   }
 

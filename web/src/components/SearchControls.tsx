@@ -37,13 +37,17 @@ export function SearchControls({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Debounce free-text search into API filter state
+  // Debounce free-text search into API filter state (skip single-char noise while typing)
   useEffect(() => {
+    const trimmedInput = searchInput.trim();
+    if (trimmedInput.length === 1 && filters.q === '') {
+      return;
+    }
     const timer = setTimeout(() => {
       if (searchInput !== filters.q) {
-        onUpdate({ q: searchInput, page: 1 });
+        onUpdate({ q: trimmedInput.length === 1 ? '' : searchInput, page: 1 });
       }
-    }, 300);
+    }, 450);
     return () => clearTimeout(timer);
   }, [searchInput]);
 

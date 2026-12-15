@@ -33,6 +33,14 @@ export function buildFtsMatchQuery(raw: string): string | null {
   return tokens.map((t) => `"${t}"*`).join(' AND ');
 }
 
+/**
+ * Escapes characters meaningful to SQLite GLOB so prefix queries use B-Tree indexes.
+ */
+export function toSafeGlobPrefix(token: string): string | null {
+  if (!/^[A-Za-z0-9._-]+$/.test(token)) return null;
+  return `${token}*`;
+}
+
 export function resolveSortClause(sortBy?: string, sortDir?: string): string {
   const col = (sortBy && SORT_COLUMN_MAP[sortBy]) || 'd.posting_date_iso';
   const dir = sortDir === 'asc' ? 'ASC' : 'DESC';
@@ -59,9 +67,93 @@ export function hasActiveFilters(params: DepositFilterParams): boolean {
 }
 
 /**
+ * Fast 1-row KPI lookup when exactly one indexed category or customer is filtered.
+ * Avoids scanning 50k–110k rows just to render KPI summary totals.
+ */
+export async function tryFastSummaryLookup(
+  db: D1Database,
+  params: DepositFilterParams
+): Promise<{
+  count: number;
+  total_qty: number;
+  total_amount: number;
+  opening_count: number;
+} | null> {
+  if (
+    params.q?.trim() ||
+    params.dateFrom?.trim() ||
+    params.dateTo?.trim() ||
+    params.onlyReturn ||
+    (params.openingMode && params.openingMode !== 'all')
+  ) {
+    return null;
+  }
+
+  const activeSingle: Array<[string, string]> = [];
+  if (params.customer?.trim()) activeSingle.push(['customer', params.customer.trim()]);
+  if (params.salesDivision?.trim()) activeSingle.push(['sales_division', params.salesDivision.trim()]);
+  if (params.salesArea?.trim()) activeSingle.push(['sales_area', params.salesArea.trim()]);
+  if (params.year?.trim()) activeSingle.push(['year', params.year.trim()]);
+  if (params.docType?.trim()) activeSingle.push(['doc_type', params.docType.trim()]);
+  if (params.material?.trim()) activeSingle.push(['material', params.material.trim()]);
+
+  if (activeSingle.length !== 1) return null;
+  const [kind, val] = activeSingle[0];
+
+  if (kind === 'customer') {
+    const row = await db
+      .prepare('SELECT tx_count, net_qty, net_amount FROM customers_summary WHERE customer_code = ?')
+      .bind(val)
+      .first<{ tx_count: number; net_qty: number; net_amount: number }>();
+    if (!row) return { count: 0, total_qty: 0, total_amount: 0, opening_count: 0 };
+    return {
+      count: row.tx_count,
+      total_qty: row.net_qty,
+      total_amount: row.net_amount,
+      opening_count: 0,
+    };
+  }
+
+  if (kind === 'year' && val === '__OPENING__') {
+    const meta = await db
+      .prepare(
+        "SELECT key, value FROM sync_metadata WHERE key IN ('opening_count', 'opening_qty', 'opening_amount')"
+      )
+      .all<{ key: string; value: string }>();
+    const map = new Map((meta.results ?? []).map((r) => [r.key, Number(r.value) || 0]));
+    if (!map.has('opening_qty')) return null;
+    return {
+      count: map.get('opening_count') ?? 0,
+      total_qty: map.get('opening_qty') ?? 0,
+      total_amount: map.get('opening_amount') ?? 0,
+      opening_count: map.get('opening_count') ?? 0,
+    };
+  }
+
+  const opt = await db
+    .prepare(
+      'SELECT row_count, total_qty, total_amount FROM filter_options WHERE option_type = ? AND option_value = ?'
+    )
+    .bind(kind, val)
+    .first<{ row_count: number; total_qty?: number; total_amount?: number }>()
+    .catch(() => null);
+
+  if (!opt || (opt.row_count > 0 && opt.total_qty === 0 && opt.total_amount === 0)) {
+    return null;
+  }
+
+  return {
+    count: opt.row_count,
+    total_qty: opt.total_qty ?? 0,
+    total_amount: opt.total_amount ?? 0,
+    opening_count: 0,
+  };
+}
+
+/**
  * Builds parameterized SQL WHERE clause for deposit search.
- * Combines indexed B-Tree filters, customer_code matches (for Thai substrings),
- * and FTS5 full-text matches.
+ * Uses indexed B-Tree GLOB prefix scans (never full-table LIKE scans),
+ * 332-row customer Thai substring lookup, and FTS5 full-text matches.
  */
 export async function buildWhereClause(
   db: D1Database,
@@ -128,7 +220,6 @@ export async function buildWhereClause(
   if (rawQ) {
     const orParts: string[] = [];
     const likeTerm = `%${rawQ}%`;
-    const prefixTerm = `${rawQ}%`;
 
     // 1. Scan only 332 rows in customers_summary for accurate Thai substring matches
     const matchedCustomers = await db
@@ -145,20 +236,19 @@ export async function buildWhereClause(
       bindings.push(...custCodes);
     }
 
-    // 2. Indexed prefix matches on key SAP reference numbers (single token)
-    if (!/\s/.test(rawQ)) {
-      orParts.push('d.document_number LIKE ?');
-      bindings.push(prefixTerm);
-      orParts.push('d.billing_number_new LIKE ?');
-      bindings.push(prefixTerm);
-      orParts.push('d.sale_order LIKE ?');
-      bindings.push(prefixTerm);
-      orParts.push('d.mat_doc_new LIKE ?');
-      bindings.push(prefixTerm);
-      orParts.push('d.reference_key_3 LIKE ?');
-      bindings.push(prefixTerm);
-      orParts.push('d.clrng_doc LIKE ?');
-      bindings.push(prefixTerm);
+    // 2. B-Tree indexed prefix matches via GLOB (never LIKE, which causes full-table scan)
+    const globPrefix = toSafeGlobPrefix(rawQ.toUpperCase());
+    if (globPrefix) {
+      orParts.push('d.document_number GLOB ?');
+      bindings.push(globPrefix);
+      orParts.push('d.billing_number_new GLOB ?');
+      bindings.push(globPrefix);
+      orParts.push('d.sale_order GLOB ?');
+      bindings.push(globPrefix);
+      orParts.push('d.mat_doc_new GLOB ?');
+      bindings.push(globPrefix);
+      orParts.push('d.reference_key_3 GLOB ?');
+      bindings.push(globPrefix);
     }
 
     // 3. FTS5 search across all indexed text & reference columns

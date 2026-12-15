@@ -166,32 +166,32 @@ export async function rebuildFilterOptionsAndMeta(
   await db.batch([
     db.prepare('DELETE FROM filter_options'),
     db.prepare(`
-      INSERT INTO filter_options (option_type, option_value, option_label, row_count)
-      SELECT 'sales_division', sales_division, sales_division, COUNT(*)
+      INSERT INTO filter_options (option_type, option_value, option_label, row_count, total_qty, total_amount)
+      SELECT 'sales_division', sales_division, sales_division, COUNT(*), COALESCE(SUM(quantity), 0), COALESCE(SUM(total_amount), 0)
       FROM deposits WHERE sales_division IS NOT NULL AND sales_division != ''
       GROUP BY sales_division
     `),
     db.prepare(`
-      INSERT INTO filter_options (option_type, option_value, option_label, row_count)
-      SELECT 'sales_area', sales_area, sales_area, COUNT(*)
+      INSERT INTO filter_options (option_type, option_value, option_label, row_count, total_qty, total_amount)
+      SELECT 'sales_area', sales_area, sales_area, COUNT(*), COALESCE(SUM(quantity), 0), COALESCE(SUM(total_amount), 0)
       FROM deposits WHERE sales_area IS NOT NULL AND sales_area != ''
       GROUP BY sales_area
     `),
     db.prepare(`
-      INSERT INTO filter_options (option_type, option_value, option_label, row_count)
-      SELECT 'year', year, year, COUNT(*)
+      INSERT INTO filter_options (option_type, option_value, option_label, row_count, total_qty, total_amount)
+      SELECT 'year', year, year, COUNT(*), COALESCE(SUM(quantity), 0), COALESCE(SUM(total_amount), 0)
       FROM deposits WHERE year IS NOT NULL AND year != ''
       GROUP BY year
     `),
     db.prepare(`
-      INSERT INTO filter_options (option_type, option_value, option_label, row_count)
-      SELECT 'doc_type', doc_type, doc_type, COUNT(*)
+      INSERT INTO filter_options (option_type, option_value, option_label, row_count, total_qty, total_amount)
+      SELECT 'doc_type', doc_type, doc_type, COUNT(*), COALESCE(SUM(quantity), 0), COALESCE(SUM(total_amount), 0)
       FROM deposits WHERE doc_type IS NOT NULL AND doc_type != ''
       GROUP BY doc_type
     `),
     db.prepare(`
-      INSERT INTO filter_options (option_type, option_value, option_label, row_count)
-      SELECT 'material', material_code, COALESCE(MAX(description), material_code), COUNT(*)
+      INSERT INTO filter_options (option_type, option_value, option_label, row_count, total_qty, total_amount)
+      SELECT 'material', material_code, COALESCE(MAX(description), material_code), COUNT(*), COALESCE(SUM(quantity), 0), COALESCE(SUM(total_amount), 0)
       FROM deposits WHERE material_code IS NOT NULL AND material_code != ''
       GROUP BY material_code
     `),
@@ -204,6 +204,8 @@ export async function rebuildFilterOptionsAndMeta(
         COALESCE(SUM(quantity), 0) AS total_qty,
         COALESCE(SUM(total_amount), 0) AS total_amount,
         SUM(CASE WHEN is_opening_balance = 1 THEN 1 ELSE 0 END) AS opening_count,
+        COALESCE(SUM(CASE WHEN is_opening_balance = 1 THEN quantity ELSE 0 END), 0) AS opening_qty,
+        COALESCE(SUM(CASE WHEN is_opening_balance = 1 THEN total_amount ELSE 0 END), 0) AS opening_amount,
         SUM(CASE WHEN return_ref IS NOT NULL AND return_ref != '' THEN 1 ELSE 0 END) AS return_count
       FROM deposits
     `)
@@ -212,6 +214,8 @@ export async function rebuildFilterOptionsAndMeta(
       total_qty: number;
       total_amount: number;
       opening_count: number;
+      opening_qty: number;
+      opening_amount: number;
       return_count: number;
     }>();
 
@@ -224,6 +228,8 @@ export async function rebuildFilterOptionsAndMeta(
     ['total_qty', String(totalQty)],
     ['total_amount', String(totalAmount)],
     ['opening_count', String(stats?.opening_count ?? 0)],
+    ['opening_qty', String(stats?.opening_qty ?? 0)],
+    ['opening_amount', String(stats?.opening_amount ?? 0)],
     ['return_count', String(stats?.return_count ?? 0)],
     ['last_synced_at', new Date().toISOString()],
   ];
@@ -454,25 +460,55 @@ export async function handleRebuildIndex(c: Context<{ Bindings: Env }>) {
   return c.json({ ok: true, mode, summary, durationMs: Date.now() - start });
 }
 
-async function deleteFtsEntriesForUids(db: D1Database, uids: string[]): Promise<void> {
+interface DiffSummaryRow {
+  id: number;
+  customer_code: string | null;
+  customer_name: string | null;
+  document_number: string | null;
+  sale_order: string | null;
+  mat_doc_new: string | null;
+  billing_number_new: string | null;
+  reference_key_3: string | null;
+  clrng_doc: string | null;
+  description: string | null;
+  remark: string | null;
+  sales_area: string | null;
+  sales_division: string | null;
+  doc_type: string | null;
+  material_code: string | null;
+  quantity: number;
+  total_amount: number;
+  is_opening_balance: number;
+  return_ref: string | null;
+  year: string | null;
+}
+
+async function fetchExistingRowsByUids(db: D1Database, uids: string[]): Promise<DiffSummaryRow[]> {
+  const results: DiffSummaryRow[] = [];
   const CHUNK = 50;
   for (let i = 0; i < uids.length; i += CHUNK) {
     const slice = uids.slice(i, i + CHUNK);
     const placeholders = slice.map(() => '?').join(', ');
-    const existing = await db
+    const res = await db
       .prepare(
         `SELECT id, customer_code, customer_name, document_number, sale_order, mat_doc_new,
                 billing_number_new, reference_key_3, clrng_doc, description, remark,
-                sales_area, return_ref, year
+                sales_area, sales_division, doc_type, material_code, quantity,
+                total_amount, is_opening_balance, return_ref, year
          FROM deposits WHERE row_uid IN (${placeholders})`
       )
       .bind(...slice)
-      .all<Record<string, unknown>>();
+      .all<DiffSummaryRow>();
+    results.push(...(res.results ?? []));
+  }
+  return results;
+}
 
-    const rows = existing.results ?? [];
-    if (rows.length === 0) continue;
-
-    const stmts = rows.map((r) =>
+async function deleteFtsRows(db: D1Database, rows: DiffSummaryRow[]): Promise<void> {
+  const CHUNK = 50;
+  for (let i = 0; i < rows.length; i += CHUNK) {
+    const slice = rows.slice(i, i + CHUNK);
+    const stmts = slice.map((r) =>
       db
         .prepare(
           `INSERT INTO deposits_fts(
@@ -524,6 +560,193 @@ async function insertFtsEntriesForUids(db: D1Database, uids: string[]): Promise<
   }
 }
 
+async function applyIncrementalSummaries(
+  db: D1Database,
+  removedRows: DiffSummaryRow[],
+  addedRows: SyncRowPayload[],
+  metadata?: { reportAsOf?: string; sourceHash?: string; finalize?: boolean }
+): Promise<{ totalRows: number; totalQty: number; totalAmount: number }> {
+  // 1. Recompute customers_summary ONLY for affected customer_codes (uses idx_deposits_customer)
+  const custSet = new Set<string>();
+  for (const r of removedRows) if (r.customer_code) custSet.add(r.customer_code);
+  for (const r of addedRows) if (r.customer_code) custSet.add(r.customer_code);
+
+  const custCodes = Array.from(custSet);
+  for (let i = 0; i < custCodes.length; i += 40) {
+    const slice = custCodes.slice(i, i + 40);
+    const placeholders = slice.map(() => '?').join(', ');
+    await db.batch([
+      db.prepare(`DELETE FROM customers_summary WHERE customer_code IN (${placeholders})`).bind(...slice),
+      db
+        .prepare(
+          `INSERT INTO customers_summary (
+             customer_code, customer_name, sales_area, sales_division,
+             opening_qty, opening_amount, movement_qty, movement_amount,
+             net_qty, net_amount, tx_count, return_count, latest_posting_date
+           )
+           SELECT
+             COALESCE(customer_code, 'UNKNOWN'),
+             MAX(COALESCE(customer_name, '-')),
+             MAX(sales_area),
+             MAX(sales_division),
+             SUM(CASE WHEN is_opening_balance = 1 THEN quantity ELSE 0 END),
+             SUM(CASE WHEN is_opening_balance = 1 THEN total_amount ELSE 0 END),
+             SUM(CASE WHEN is_opening_balance = 0 THEN quantity ELSE 0 END),
+             SUM(CASE WHEN is_opening_balance = 0 THEN total_amount ELSE 0 END),
+             SUM(quantity),
+             SUM(total_amount),
+             COUNT(*),
+             SUM(CASE WHEN return_ref IS NOT NULL AND return_ref != '' THEN 1 ELSE 0 END),
+             MAX(posting_date_iso)
+           FROM deposits
+           WHERE customer_code IN (${placeholders})
+           GROUP BY customer_code`
+        )
+        .bind(...slice),
+    ]);
+  }
+
+  // 2. Apply delta updates to filter_options (0 table scans on deposits)
+  const optionDeltas = new Map<
+    string,
+    { type: string; value: string; label: string; count: number; qty: number; amt: number }
+  >();
+  const addDelta = (
+    type: string,
+    value: string | null | undefined,
+    label: string | null | undefined,
+    sign: 1 | -1,
+    qty: number,
+    amt: number
+  ) => {
+    if (!value) return;
+    const key = `${type}\x1f${value}`;
+    const entry = optionDeltas.get(key) ?? {
+      type,
+      value,
+      label: label || value,
+      count: 0,
+      qty: 0,
+      amt: 0,
+    };
+    entry.count += sign;
+    entry.qty += sign * qty;
+    entry.amt += sign * amt;
+    optionDeltas.set(key, entry);
+  };
+
+  for (const r of removedRows) {
+    const q = Number(r.quantity ?? 0);
+    const a = Number(r.total_amount ?? 0);
+    addDelta('sales_division', r.sales_division, r.sales_division, -1, q, a);
+    addDelta('sales_area', r.sales_area, r.sales_area, -1, q, a);
+    addDelta('year', r.year, r.year, -1, q, a);
+    addDelta('doc_type', r.doc_type, r.doc_type, -1, q, a);
+    addDelta('material', r.material_code, r.description, -1, q, a);
+  }
+  for (const r of addedRows) {
+    const q = Number(r.quantity ?? 0);
+    const a = Number(r.total_amount ?? 0);
+    addDelta('sales_division', r.sales_division, r.sales_division, 1, q, a);
+    addDelta('sales_area', r.sales_area, r.sales_area, 1, q, a);
+    addDelta('year', r.year, r.year, 1, q, a);
+    addDelta('doc_type', r.doc_type, r.doc_type, 1, q, a);
+    addDelta('material', r.material_code, r.description, 1, q, a);
+  }
+
+  const optStmts: D1PreparedStatement[] = [];
+  for (const d of optionDeltas.values()) {
+    if (d.count === 0 && d.qty === 0 && d.amt === 0) continue;
+    optStmts.push(
+      db
+        .prepare(
+          `INSERT INTO filter_options (option_type, option_value, option_label, row_count, total_qty, total_amount)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(option_type, option_value) DO UPDATE SET
+             row_count = MAX(0, filter_options.row_count + excluded.row_count),
+             total_qty = filter_options.total_qty + excluded.total_qty,
+             total_amount = filter_options.total_amount + excluded.total_amount`
+        )
+        .bind(d.type, d.value, d.label, d.count, d.qty, d.amt)
+    );
+  }
+  if (optStmts.length > 0) {
+    for (let i = 0; i < optStmts.length; i += 50) {
+      await db.batch(optStmts.slice(i, i + 50));
+    }
+    await db.prepare('DELETE FROM filter_options WHERE row_count <= 0').run();
+  }
+
+  // 3. Apply delta updates to global sync_metadata counters (0 table scans)
+  const metaRes = await db
+    .prepare(
+      "SELECT key, value FROM sync_metadata WHERE key IN ('total_rows', 'total_qty', 'total_amount', 'opening_count', 'opening_qty', 'opening_amount', 'return_count')"
+    )
+    .all<{ key: string; value: string }>();
+  const metaMap = new Map((metaRes.results ?? []).map((r) => [r.key, Number(r.value) || 0]));
+
+  let dRows = addedRows.length - removedRows.length;
+  let dQty = 0;
+  let dAmt = 0;
+  let dOpenCnt = 0;
+  let dOpenQty = 0;
+  let dOpenAmt = 0;
+  let dRetCnt = 0;
+
+  for (const r of removedRows) {
+    const q = Number(r.quantity ?? 0);
+    const a = Number(r.total_amount ?? 0);
+    dQty -= q;
+    dAmt -= a;
+    if (r.is_opening_balance) {
+      dOpenCnt -= 1;
+      dOpenQty -= q;
+      dOpenAmt -= a;
+    }
+    if (r.return_ref) dRetCnt -= 1;
+  }
+  for (const r of addedRows) {
+    const q = Number(r.quantity ?? 0);
+    const a = Number(r.total_amount ?? 0);
+    dQty += q;
+    dAmt += a;
+    if (r.is_opening_balance) {
+      dOpenCnt += 1;
+      dOpenQty += q;
+      dOpenAmt += a;
+    }
+    if (r.return_ref) dRetCnt += 1;
+  }
+
+  const totalRows = Math.max(0, (metaMap.get('total_rows') ?? 0) + dRows);
+  const totalQty = (metaMap.get('total_qty') ?? 0) + dQty;
+  const totalAmount = (metaMap.get('total_amount') ?? 0) + dAmt;
+
+  const updates: Array<[string, string]> = [
+    ['total_rows', String(totalRows)],
+    ['total_qty', String(totalQty)],
+    ['total_amount', String(totalAmount)],
+    ['opening_count', String(Math.max(0, (metaMap.get('opening_count') ?? 0) + dOpenCnt))],
+    ['opening_qty', String((metaMap.get('opening_qty') ?? 0) + dOpenQty)],
+    ['opening_amount', String((metaMap.get('opening_amount') ?? 0) + dOpenAmt)],
+    ['return_count', String(Math.max(0, (metaMap.get('return_count') ?? 0) + dRetCnt))],
+  ];
+
+  if (metadata?.finalize !== false) {
+    updates.push(['last_synced_at', new Date().toISOString()]);
+    if (metadata?.reportAsOf) updates.push(['report_as_of', metadata.reportAsOf]);
+    if (metadata?.sourceHash) updates.push(['source_hash', metadata.sourceHash]);
+  }
+
+  await db.batch(
+    updates.map(([k, v]) =>
+      db.prepare('INSERT OR REPLACE INTO sync_metadata (key, value) VALUES (?, ?)').bind(k, v)
+    )
+  );
+
+  return { totalRows, totalQty, totalAmount };
+}
+
 export async function handleDiffSync(c: Context<{ Bindings: Env }>) {
   const start = Date.now();
   const body = await c.req.json<{
@@ -537,13 +760,12 @@ export async function handleDiffSync(c: Context<{ Bindings: Env }>) {
   const deleteUids = body.deleteUids ?? [];
   const upsertRows = body.upsertRows ?? [];
 
-  const affectedUidsToDeleteFts = [
-    ...deleteUids,
-    ...upsertRows.map((r) => r.row_uid),
-  ];
+  const affectedUids = [...deleteUids, ...upsertRows.map((r) => r.row_uid)];
+  const existingRows =
+    affectedUids.length > 0 ? await fetchExistingRowsByUids(c.env.DB, affectedUids) : [];
 
-  if (affectedUidsToDeleteFts.length > 0) {
-    await deleteFtsEntriesForUids(c.env.DB, affectedUidsToDeleteFts);
+  if (existingRows.length > 0) {
+    await deleteFtsRows(c.env.DB, existingRows);
   }
 
   for (let i = 0; i < deleteUids.length; i += 50) {
@@ -562,13 +784,13 @@ export async function handleDiffSync(c: Context<{ Bindings: Env }>) {
     );
   }
 
-  let summary: { totalRows: number; totalQty: number; totalAmount: number } | undefined;
-  if (body.finalize !== false) {
-    summary = await rebuildSummaryTables(c.env.DB, {
-      reportAsOf: body.reportAsOf,
-      sourceHash: body.sourceHash,
-    });
+  const summary = await applyIncrementalSummaries(c.env.DB, existingRows, upsertRows, {
+    reportAsOf: body.reportAsOf,
+    sourceHash: body.sourceHash,
+    finalize: body.finalize,
+  });
 
+  if (body.finalize !== false) {
     await c.env.DB.prepare(
       `INSERT INTO sync_logs (sync_type, status, report_as_of, source_hash, total_rows, inserted_rows, deleted_rows, duration_ms, message)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
