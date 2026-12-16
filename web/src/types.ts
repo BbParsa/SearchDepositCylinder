@@ -57,6 +57,8 @@ export interface FilterOption {
   value: string;
   label: string;
   count: number;
+  totalQty?: number;
+  totalAmount?: number;
 }
 
 export interface MetaResponse {

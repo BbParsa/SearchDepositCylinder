@@ -74,7 +74,7 @@ app.get('/api/health', (c) => c.json({ ok: true, service: 'search-deposit-cylind
 app.get('/api/meta', async (c) => {
   const [optionsRes, metaRes, logsRes] = await c.env.DB.batch([
     c.env.DB.prepare(
-      'SELECT option_type, option_value, option_label, row_count FROM filter_options ORDER BY option_type, row_count DESC'
+      'SELECT option_type, option_value, option_label, row_count, total_qty, total_amount FROM filter_options ORDER BY option_type, row_count DESC'
     ),
     c.env.DB.prepare('SELECT key, value FROM sync_metadata'),
     c.env.DB.prepare(
@@ -82,7 +82,10 @@ app.get('/api/meta', async (c) => {
     ),
   ]);
 
-  const options: Record<string, Array<{ value: string; label: string; count: number }>> = {
+  const options: Record<
+    string,
+    Array<{ value: string; label: string; count: number; totalQty: number; totalAmount: number }>
+  > = {
     sales_division: [],
     sales_area: [],
     year: [],
@@ -95,12 +98,16 @@ app.get('/api/meta', async (c) => {
     option_value: string;
     option_label: string | null;
     row_count: number;
+    total_qty?: number;
+    total_amount?: number;
   }>) {
     if (!options[row.option_type]) options[row.option_type] = [];
     options[row.option_type].push({
       value: row.option_value,
       label: row.option_label ?? row.option_value,
       count: row.row_count,
+      totalQty: Number(row.total_qty ?? 0),
+      totalAmount: Number(row.total_amount ?? 0),
     });
   }
 
