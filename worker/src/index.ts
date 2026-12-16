@@ -22,6 +22,25 @@ import type { DepositFilterParams, DepositRow, Env } from './types';
 
 const app = new Hono<{ Bindings: Env }>();
 
+app.onError((err, c) => {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (
+    msg.includes('daily row read limit') ||
+    msg.includes('daily row write limit') ||
+    msg.includes('free tier')
+  ) {
+    return c.json(
+      {
+        error: 'D1_QUOTA_EXCEEDED',
+        message:
+          'วันนี้ฐานข้อมูล Cloudflare D1 Free Tier ใช้งานครบโควตารายวันแล้ว (รีเซ็ตอัตโนมัติเวลา 07:00 น. หรือใช้งานต่อได้ทันทีเมื่ออัปเกรด Workers Paid)',
+      },
+      429
+    );
+  }
+  return c.json({ error: 'INTERNAL_ERROR', message: msg }, 500);
+});
+
 function parseFilterParams(c: { req: { query: (k: string) => string | undefined } }): DepositFilterParams {
   const page = Math.max(1, Number.parseInt(c.req.query('page') ?? '1', 10) || 1);
   const rawLimit = Number.parseInt(c.req.query('limit') ?? '50', 10) || 50;

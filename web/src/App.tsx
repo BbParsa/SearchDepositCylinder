@@ -54,12 +54,23 @@ export default function App() {
         currentFilters as unknown as Record<string, string | number | boolean>
       );
       const res = await fetch(`/api/deposits?${qs}`, { signal });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => null) as { error?: string; message?: string } | null;
+        if (res.status === 429 && errBody?.message) {
+          throw new Error(errBody.message);
+        }
+        throw new Error(`HTTP ${res.status}`);
+      }
       const json = (await res.json()) as DepositsResponse;
       setDeposits(json);
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
-        setErrorMsg('เกิดข้อผิดพลาดในการค้นหาข้อมูล กรุณาลองใหม่อีกครั้ง');
+        const message = (err as Error).message;
+        setErrorMsg(
+          message && !message.startsWith('HTTP ')
+            ? message
+            : 'เกิดข้อผิดพลาดในการค้นหาข้อมูล กรุณาลองใหม่อีกครั้ง'
+        );
       }
     } finally {
       setLoading(false);
