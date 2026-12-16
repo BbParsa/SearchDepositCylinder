@@ -47,7 +47,7 @@ export function resolveSortClause(sortBy?: string, sortDir?: string): string {
   if (col === 'd.posting_date_iso') {
     return `${col} ${dir}, d.id ${dir}`;
   }
-  return `${col} ${dir}, d.posting_date_iso DESC, d.id DESC`;
+  return `${col} ${dir}, d.posting_date_iso ${dir}, d.id ${dir}`;
 }
 
 export function hasActiveFilters(params: DepositFilterParams): boolean {
@@ -83,8 +83,7 @@ export async function tryFastSummaryLookup(
     params.q?.trim() ||
     params.dateFrom?.trim() ||
     params.dateTo?.trim() ||
-    params.onlyReturn ||
-    (params.openingMode && params.openingMode !== 'all')
+    params.onlyReturn
   ) {
     return null;
   }
@@ -97,6 +96,37 @@ export async function tryFastSummaryLookup(
   if (params.docType?.trim()) activeSingle.push(['doc_type', params.docType.trim()]);
   if (params.material?.trim()) activeSingle.push(['material', params.material.trim()]);
 
+  // Fast path for openingMode=opening or openingMode=movement with no other filters
+  if (activeSingle.length === 0 && params.openingMode && params.openingMode !== 'all') {
+    const meta = await db
+      .prepare(
+        "SELECT key, value FROM sync_metadata WHERE key IN ('total_rows', 'total_qty', 'total_amount', 'opening_count', 'opening_qty', 'opening_amount')"
+      )
+      .all<{ key: string; value: string }>();
+    const map = new Map((meta.results ?? []).map((r) => [r.key, Number(r.value) || 0]));
+    if (!map.has('opening_qty')) return null;
+
+    const openCnt = map.get('opening_count') ?? 0;
+    const openQty = map.get('opening_qty') ?? 0;
+    const openAmt = map.get('opening_amount') ?? 0;
+
+    if (params.openingMode === 'opening') {
+      return {
+        count: openCnt,
+        total_qty: openQty,
+        total_amount: openAmt,
+        opening_count: openCnt,
+      };
+    }
+    return {
+      count: Math.max(0, (map.get('total_rows') ?? 0) - openCnt),
+      total_qty: (map.get('total_qty') ?? 0) - openQty,
+      total_amount: (map.get('total_amount') ?? 0) - openAmt,
+      opening_count: 0,
+    };
+  }
+
+  if (params.openingMode && params.openingMode !== 'all') return null;
   if (activeSingle.length !== 1) return null;
   const [kind, val] = activeSingle[0];
 

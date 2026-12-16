@@ -37,15 +37,15 @@ export function SearchControls({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Debounce free-text search into API filter state (skip single-char noise while typing)
+  // Debounce free-text search into API filter state (skip <3-char partial typing noise; Enter still works)
   useEffect(() => {
     const trimmedInput = searchInput.trim();
-    if (trimmedInput.length === 1 && filters.q === '') {
+    if (trimmedInput.length > 0 && trimmedInput.length < 3 && filters.q === '') {
       return;
     }
     const timer = setTimeout(() => {
       if (searchInput !== filters.q) {
-        onUpdate({ q: trimmedInput.length === 1 ? '' : searchInput, page: 1 });
+        onUpdate({ q: trimmedInput.length > 0 && trimmedInput.length < 3 ? '' : searchInput, page: 1 });
       }
     }, 450);
     return () => clearTimeout(timer);

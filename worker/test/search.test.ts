@@ -22,7 +22,7 @@ describe('search helpers', () => {
 
   it('whitelists sort columns to prevent SQL injection', () => {
     expect(resolveSortClause('total_amount', 'asc')).toBe(
-      'd.total_amount ASC, d.posting_date_iso DESC, d.id DESC'
+      'd.total_amount ASC, d.posting_date_iso ASC, d.id ASC'
     );
     expect(resolveSortClause('DROP TABLE deposits;--', 'desc')).toBe(
       'd.posting_date_iso DESC, d.id DESC'
