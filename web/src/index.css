@@ -3,14 +3,16 @@
 :root {
   --color-primary: #0f172a;
   --color-accent: #0369a1;
-  --color-bg: #f8fafc;
+  --color-bg: #f4f5f7;
   --color-surface: #ffffff;
   --color-border: #e2e8f0;
   --color-muted: #f1f5f9;
   --color-muted-fg: #475569;
   --color-positive: #047857;
   --color-destructive: #dc2626;
-  --header-height: 76px;
+  --sidebar-width: 272px;
+  --header-height: 56px;
+  --table-row-height: 36px;
 }
 
 @layer base {
@@ -32,6 +34,13 @@
     outline: 2px solid var(--color-accent);
     outline-offset: 2px;
   }
+}
+
+.dark-sidebar button:focus-visible,
+.dark-sidebar input:focus-visible,
+.dark-sidebar select:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
 }
 
 .tabular-nums {

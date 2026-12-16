@@ -2,18 +2,18 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
-  Database,
   Download,
-  Flame,
-  RefreshCw,
+  Filter,
   Search,
+  SlidersHorizontal,
+  X,
 } from 'lucide-react';
+import { SidebarFilters } from './components/SidebarFilters';
 import { AnalyticsOverview } from './components/AnalyticsOverview';
-import { SearchControls } from './components/SearchControls';
 import { TransactionTable } from './components/TransactionTable';
 import { DetailDrawer } from './components/DetailDrawer';
 import { DealerSummaryView } from './components/DealerSummaryView';
-import { buildDepositsQueryString, formatNumber, formatSyncDateTime } from './format';
+import { buildDepositsQueryString, formatNumber } from './format';
 import {
   DEFAULT_FILTERS,
   type CustomerSummary,
@@ -31,6 +31,7 @@ export default function App() {
   const [deposits, setDeposits] = useState<DepositsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [selectedRow, setSelectedRow] = useState<DepositRow | null>(null);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const lastRowTriggerRef = useRef<HTMLElement | null>(null);
 
@@ -117,145 +118,241 @@ export default function App() {
     });
   }, []);
 
-  const totalRows = meta?.metadata.total_rows ? Number(meta.metadata.total_rows) : 0;
-  const reportAsOf = meta?.metadata.report_as_of;
-  const lastSynced = meta?.metadata.last_synced_at;
+  const activeChips: Array<{ key: string; label: string; onClear: () => void }> = [];
+  if (filters.q) {
+    activeChips.push({
+      key: 'q',
+      label: `คำค้น: "${filters.q}"`,
+      onClear: () => updateFilters({ q: '', page: 1 }),
+    });
+  }
+  if (filters.customer) {
+    activeChips.push({
+      key: 'customer',
+      label: `ผู้แทนฯ: ${filters.customerLabel || filters.customer}`,
+      onClear: () => updateFilters({ customer: '', customerLabel: '', page: 1 }),
+    });
+  }
+  if (filters.salesDivision) {
+    activeChips.push({
+      key: 'div',
+      label: `ส่วนขาย: ${filters.salesDivision}`,
+      onClear: () => updateFilters({ salesDivision: '', page: 1 }),
+    });
+  }
+  if (filters.salesArea) {
+    activeChips.push({
+      key: 'area',
+      label: `เขต: ${filters.salesArea}`,
+      onClear: () => updateFilters({ salesArea: '', page: 1 }),
+    });
+  }
+  if (filters.year) {
+    activeChips.push({
+      key: 'year',
+      label: filters.year === '__OPENING__' ? 'ปี: ยอดยกมา' : `ปี: ${filters.year}`,
+      onClear: () => updateFilters({ year: '', page: 1 }),
+    });
+  }
+  if (filters.docType) {
+    activeChips.push({
+      key: 'docType',
+      label: `Type: ${filters.docType}`,
+      onClear: () => updateFilters({ docType: '', page: 1 }),
+    });
+  }
+  if (filters.material) {
+    const matLabel =
+      meta?.options.material.find((m) => m.value === filters.material)?.label || filters.material;
+    activeChips.push({
+      key: 'material',
+      label: `ถัง: ${matLabel}`,
+      onClear: () => updateFilters({ material: '', page: 1 }),
+    });
+  }
+  if (filters.dateFrom || filters.dateTo) {
+    activeChips.push({
+      key: 'dates',
+      label: `วันที่: ${filters.dateFrom || '...'} – ${filters.dateTo || '...'}`,
+      onClear: () => updateFilters({ dateFrom: '', dateTo: '', page: 1 }),
+    });
+  }
+  if (filters.openingMode !== 'all') {
+    activeChips.push({
+      key: 'openingMode',
+      label: filters.openingMode === 'opening' ? 'เฉพาะยอดยกมา' : 'เฉพาะเคลื่อนไหวปกติ',
+      onClear: () => updateFilters({ openingMode: 'all', page: 1 }),
+    });
+  }
+  if (filters.onlyReturn) {
+    activeChips.push({
+      key: 'onlyReturn',
+      label: 'เฉพาะ Return',
+      onClear: () => updateFilters({ onlyReturn: false, page: 1 }),
+    });
+  }
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] flex flex-col">
-      {/* Top Navbar */}
-      <header className="bg-white border-b border-slate-200 sticky top-0 z-20">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-3 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#0F172A] to-[#0369A1] text-white flex items-center justify-center shadow-xs shrink-0">
-              <Flame className="w-5 h-5" strokeWidth={1.75} aria-hidden="true" />
-            </div>
-            <div className="min-w-0">
-              <h1 className="text-base sm:text-lg font-bold text-[#0F172A] leading-tight truncate">
-                รายงานเงินมัดจำถังก๊าซรวม (ขส. / ขภ.)
-              </h1>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 mt-0.5 tabular-nums">
-                <span className="inline-flex items-center gap-1 font-medium">
-                  <Database className="w-3.5 h-3.5 text-[#0369A1]" aria-hidden="true" />
-                  {formatNumber(totalRows)} รายการ • {formatNumber(customers.length)} ผู้แทนฯ
-                </span>
-                {reportAsOf && (
-                  <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-sky-50 text-[#0369A1] font-semibold border border-sky-200">
-                    ข้อมูล ณ {reportAsOf}
+    <div className="min-h-screen bg-[#F4F5F7] flex">
+      {/* Dark Slate Left Filter Sidebar */}
+      <SidebarFilters
+        filters={filters}
+        meta={meta}
+        customers={customers}
+        mobileOpen={mobileFiltersOpen}
+        onCloseMobile={() => setMobileFiltersOpen(false)}
+        onUpdate={updateFilters}
+        onReset={resetFilters}
+      />
+
+      {/* Right Main Area */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Compact Command Bar (56px) */}
+        <header className="bg-white border-b border-slate-200 sticky top-0 z-20 min-h-[56px]">
+          <div className="px-4 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileFiltersOpen(true)}
+                aria-label="เปิดแถบค้นหาและตัวกรอง"
+                className="lg:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0F172A] text-white text-xs font-semibold cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>ตัวกรอง</span>
+                {activeChips.length > 0 && (
+                  <span className="bg-[#0369A1] text-white text-[10px] px-1.5 rounded-full">
+                    {activeChips.length}
                   </span>
                 )}
-                <span className="inline-flex items-center gap-1 text-slate-600">
-                  <RefreshCw className="w-3 h-3" aria-hidden="true" />
-                  ซิงค์ล่าสุด: {formatSyncDateTime(lastSynced)}
-                </span>
+              </button>
+              <h1 className="text-sm sm:text-base font-bold text-[#0F172A] truncate">
+                รายงานเงินมัดจำถังก๊าซรวม (ขส. / ขภ.)
+              </h1>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <div role="tablist" aria-label="มุมมองข้อมูล" className="flex items-center bg-slate-100 p-0.5 rounded-lg">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'transactions'}
+                  onClick={() => setTab('transactions')}
+                  className={`min-h-[32px] inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    tab === 'transactions'
+                      ? 'bg-white text-[#0F172A] shadow-xs'
+                      : 'text-slate-700 hover:text-[#0F172A]'
+                  }`}
+                >
+                  <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                  ค้นหารายการ
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'dealers'}
+                  onClick={() => setTab('dealers')}
+                  className={`min-h-[32px] inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    tab === 'dealers'
+                      ? 'bg-white text-[#0F172A] shadow-xs'
+                      : 'text-slate-700 hover:text-[#0F172A]'
+                  }`}
+                >
+                  <Building2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  สรุปรายผู้แทนฯ ({formatNumber(customers.length)})
+                </button>
               </div>
+
+              {tab === 'transactions' && (
+                <button
+                  type="button"
+                  onClick={handleExportCsv}
+                  className="min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#047857] hover:bg-emerald-800 text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer"
+                  title="ดาวน์โหลดผลลัพธ์ที่กรองอยู่เป็นไฟล์ CSV (สูงสุด 25,000 แถว)"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  Export CSV
+                </button>
+              )}
             </div>
           </div>
+        </header>
 
-          {/* Right Controls: Tabs + Export */}
-          <div className="flex items-center gap-2.5 flex-wrap">
-            <div role="tablist" aria-label="มุมมองข้อมูล" className="flex items-center bg-slate-100 p-1 rounded-xl">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'transactions'}
-                onClick={() => setTab('transactions')}
-                className={`min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors duration-150 cursor-pointer ${
-                  tab === 'transactions'
-                    ? 'bg-white text-[#0F172A] shadow-xs'
-                    : 'text-slate-700 hover:text-[#0F172A]'
-                }`}
-              >
-                <Search className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                ค้นหารายการ
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'dealers'}
-                onClick={() => setTab('dealers')}
-                className={`min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors duration-150 cursor-pointer ${
-                  tab === 'dealers'
-                    ? 'bg-white text-[#0F172A] shadow-xs'
-                    : 'text-slate-700 hover:text-[#0F172A]'
-                }`}
-              >
-                <Building2 className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                สรุปรายผู้แทนฯ ({formatNumber(customers.length)})
-              </button>
-            </div>
-
-            {tab === 'transactions' && (
-              <button
-                type="button"
-                onClick={handleExportCsv}
-                className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#047857] hover:bg-emerald-800 text-white text-xs font-semibold shadow-xs transition-colors duration-150 cursor-pointer"
-                title="ดาวน์โหลดผลลัพธ์ที่กรองอยู่เป็นไฟล์ CSV (สูงสุด 25,000 แถว)"
-              >
-                <Download className="w-3.5 h-3.5" strokeWidth={1.75} aria-hidden="true" />
-                Export CSV
-              </button>
-            )}
-          </div>
-        </div>
-      </header>
-
-      {/* Main Content */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 space-y-4">
-        {errorMsg && (
-          <div
-            role="alert"
-            className="bg-rose-50 border border-rose-200 text-[#DC2626] text-xs font-medium px-4 py-3 rounded-xl flex items-center justify-between gap-3"
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>{errorMsg}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => fetchDeposits(filters)}
-              className="shrink-0 px-3 py-1.5 rounded-lg bg-white border border-rose-200 text-rose-700 hover:bg-rose-100 font-semibold cursor-pointer"
+        {/* Main Workspace */}
+        <main className="flex-1 p-3.5 sm:p-4 space-y-3 max-w-[1600px] w-full mx-auto">
+          {errorMsg && (
+            <div
+              role="alert"
+              className="bg-rose-50 border border-rose-200 text-[#DC2626] text-xs font-medium px-3.5 py-2.5 rounded-xl flex items-center justify-between gap-3"
             >
-              ลองใหม่
-            </button>
-          </div>
-        )}
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>{errorMsg}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => fetchDeposits(filters)}
+                className="shrink-0 px-3 py-1 rounded-lg bg-white border border-rose-200 text-rose-700 hover:bg-rose-100 font-semibold cursor-pointer"
+              >
+                ลองใหม่
+              </button>
+            </div>
+          )}
 
-        {tab === 'transactions' ? (
-          <>
-            <AnalyticsOverview meta={meta} filters={filters} onUpdate={updateFilters} />
-            <SearchControls
-              filters={filters}
-              meta={meta}
+          {tab === 'transactions' ? (
+            <>
+              {/* Active Filter Chips Strip */}
+              {activeChips.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5" aria-label="ตัวกรองที่กำลังใช้งาน">
+                  {activeChips.map((chip) => (
+                    <span
+                      key={chip.key}
+                      className="inline-flex items-center gap-1.5 max-w-full bg-white text-[#0F172A] border border-sky-200 text-xs font-semibold px-2.5 py-1 rounded-full shadow-2xs"
+                    >
+                      <Filter className="w-3 h-3 text-[#0369A1] shrink-0" aria-hidden="true" />
+                      <span className="min-w-0 whitespace-nowrap truncate max-w-[220px]">
+                        {chip.label}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={chip.onClear}
+                        aria-label={`ลบตัวกรอง ${chip.label}`}
+                        className="shrink-0 text-slate-500 hover:text-[#DC2626] p-0.5 rounded-full cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <AnalyticsOverview meta={meta} filters={filters} onUpdate={updateFilters} />
+
+              <TransactionTable
+                data={deposits}
+                loading={loading}
+                filters={filters}
+                onUpdate={updateFilters}
+                onSelectRow={(row, triggerEl) => {
+                  lastRowTriggerRef.current = triggerEl ?? null;
+                  setSelectedRow(row);
+                }}
+              />
+            </>
+          ) : (
+            <DealerSummaryView
               customers={customers}
-              onUpdate={updateFilters}
-              onReset={resetFilters}
-            />
-            <TransactionTable
-              data={deposits}
-              loading={loading}
-              filters={filters}
-              onUpdate={updateFilters}
-              onSelectRow={(row, triggerEl) => {
-                lastRowTriggerRef.current = triggerEl ?? null;
-                setSelectedRow(row);
+              onSelectDealer={(code, name) => {
+                updateFilters({
+                  ...DEFAULT_FILTERS,
+                  customer: code,
+                  customerLabel: `${code} — ${name}`,
+                });
+                setTab('transactions');
               }}
             />
-          </>
-        ) : (
-          <DealerSummaryView
-            customers={customers}
-            onSelectDealer={(code, name) => {
-              updateFilters({
-                ...DEFAULT_FILTERS,
-                customer: code,
-                customerLabel: `${code} — ${name}`,
-              });
-              setTab('transactions');
-            }}
-          />
-        )}
-      </main>
+          )}
+        </main>
+      </div>
 
       <DetailDrawer
         row={selectedRow}

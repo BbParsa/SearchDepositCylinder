@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { BarChart3, ChevronDown, ChevronUp, Layers, PieChart } from 'lucide-react';
+import { BarChart3, ChevronDown, ChevronUp, Layers } from 'lucide-react';
 import type { FilterState, MetaResponse } from '../types';
 import { formatCurrency, formatNumber } from '../format';
 
@@ -10,13 +10,15 @@ interface AnalyticsOverviewProps {
 }
 
 export function AnalyticsOverview({ meta, filters, onUpdate }: AnalyticsOverviewProps) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(true);
 
   if (!meta) return null;
 
   const divisions = meta.options.sales_division ?? [];
   const years = [...(meta.options.year ?? [])].sort((a, b) => a.value.localeCompare(b.value));
-  const topMaterials = (meta.options.material ?? []).slice(0, 5);
+  const topMaterials = (meta.options.material ?? []).slice(0, 4);
+
+  if (divisions.length === 0 && years.length === 0) return null;
 
   const totalDivCount = divisions.reduce((s, d) => s + d.count, 0) || 1;
   const maxYearCount = Math.max(...years.map((y) => y.count), 1);
@@ -25,34 +27,27 @@ export function AnalyticsOverview({ meta, filters, onUpdate }: AnalyticsOverview
   return (
     <section
       aria-label="ภาพรวมข้อมูลตามหมวดหมู่"
-      className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden"
+      className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden"
     >
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         aria-controls="analytics-overview-panel"
-        className="w-full px-4 sm:px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-50/80 transition-colors duration-150 cursor-pointer"
+        className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-50 transition-colors cursor-pointer"
       >
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className="w-7 h-7 rounded-lg bg-sky-50 text-[#0369A1] flex items-center justify-center shrink-0">
-            <BarChart3 className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+        <div className="flex items-center gap-2 min-w-0">
+          <BarChart3 className="w-4 h-4 text-[#0369A1] shrink-0" aria-hidden="true" />
+          <span className="text-xs font-bold text-slate-900 truncate">
+            สรุปภาพรวม ขส./ขภ. • รายปี • ชนิดถัง (คลิกที่กราฟเพื่อกรองตารางได้ทันที)
           </span>
-          <div className="min-w-0">
-            <span className="text-xs sm:text-sm font-semibold text-slate-900">
-              ภาพรวมสัดส่วนข้อมูล (คลิกกราฟเพื่อกรองได้ทันที)
-            </span>
-            <span className="hidden md:inline text-xs text-slate-600 ml-2">
-              • แยกตามส่วนขาย ขส./ขภ., รายปี 2018–2026 และ Top 5 ชนิดถัง
-            </span>
-          </div>
         </div>
-        <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0369A1] shrink-0">
-          <span>{open ? 'ซ่อนภาพรวม' : 'แสดงภาพรวม'}</span>
+        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0369A1] shrink-0">
+          <span>{open ? 'ย่อกราฟ' : 'แสดงกราฟ'}</span>
           {open ? (
-            <ChevronUp className="w-4 h-4" aria-hidden="true" />
+            <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
           ) : (
-            <ChevronDown className="w-4 h-4" aria-hidden="true" />
+            <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
           )}
         </span>
       </button>
@@ -60,15 +55,11 @@ export function AnalyticsOverview({ meta, filters, onUpdate }: AnalyticsOverview
       {open && (
         <div
           id="analytics-overview-panel"
-          className="px-4 sm:px-5 pb-5 pt-3 border-t border-slate-100 grid grid-cols-1 lg:grid-cols-3 gap-5"
+          className="px-3.5 pb-3.5 pt-2.5 border-t border-slate-100 grid grid-cols-1 xl:grid-cols-12 gap-3.5"
         >
-          {/* 1. Sales Division Breakdown */}
-          <div className="space-y-3">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-              <PieChart className="w-3.5 h-3.5 text-[#0369A1]" aria-hidden="true" />
-              <span>สัดส่วนตามส่วนขาย (ขส. / ขภ.)</span>
-            </div>
-            <div className="h-3 w-full rounded-full overflow-hidden bg-slate-100 flex">
+          {/* 1. Sales Division + Top Materials (5 cols) */}
+          <div className="xl:col-span-6 space-y-2.5">
+            <div className="h-2.5 w-full rounded-full overflow-hidden bg-slate-100 flex">
               {divisions.map((div) => {
                 const pct = (div.count / totalDivCount) * 100;
                 const isKhS = div.value === 'ขส.';
@@ -82,7 +73,8 @@ export function AnalyticsOverview({ meta, filters, onUpdate }: AnalyticsOverview
                 );
               })}
             </div>
-            <div className="space-y-2">
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {divisions.map((div) => {
                 const pct = (div.count / totalDivCount) * 100;
                 const active = filters.salesDivision === div.value;
@@ -97,27 +89,27 @@ export function AnalyticsOverview({ meta, filters, onUpdate }: AnalyticsOverview
                         page: 1,
                       })
                     }
-                    className={`w-full text-left p-2.5 rounded-xl border transition-colors duration-150 cursor-pointer ${
+                    className={`text-left px-2.5 py-2 rounded-lg border transition-colors cursor-pointer ${
                       active
                         ? 'border-[#0369A1] bg-sky-50/70'
                         : 'border-slate-200 hover:bg-slate-50'
                     }`}
                   >
                     <div className="flex items-center justify-between text-xs">
-                      <span className="inline-flex items-center gap-2 font-semibold text-slate-900">
+                      <span className="inline-flex items-center gap-1.5 font-bold text-slate-900">
                         <span
-                          className={`w-2.5 h-2.5 rounded-full ${
+                          className={`w-2 h-2 rounded-full ${
                             isKhS ? 'bg-[#0369A1]' : 'bg-indigo-500'
                           }`}
                           aria-hidden="true"
                         />
                         {div.label} ({pct.toFixed(1)}%)
                       </span>
-                      <span className="tabular-nums font-medium text-slate-700">
-                        {formatNumber(div.count)} รายการ
+                      <span className="tabular-nums text-[11px] font-semibold text-slate-700">
+                        {formatNumber(div.count)}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between text-[11px] text-slate-600 mt-1 tabular-nums">
+                    <div className="flex items-center justify-between text-[11px] text-slate-600 mt-0.5 tabular-nums">
                       <span>{formatNumber(div.totalQty)} ถัง</span>
                       <span>{formatCurrency(div.totalAmount)} ฿</span>
                     </div>
@@ -125,15 +117,57 @@ export function AnalyticsOverview({ meta, filters, onUpdate }: AnalyticsOverview
                 );
               })}
             </div>
+
+            <div className="space-y-1 pt-0.5">
+              <div className="flex items-center gap-1 text-[11px] font-bold text-slate-700">
+                <Layers className="w-3 h-3 text-[#0369A1]" aria-hidden="true" />
+                <span>Top ชนิดถัง</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {topMaterials.map((m) => {
+                  const pct = Math.max(4, Math.round((m.count / maxMatCount) * 100));
+                  const active = filters.material === m.value;
+                  return (
+                    <button
+                      key={m.value}
+                      type="button"
+                      onClick={() => onUpdate({ material: active ? '' : m.value, page: 1 })}
+                      className={`text-left px-2 py-1 rounded-md border transition-colors cursor-pointer ${
+                        active
+                          ? 'border-[#0369A1] bg-sky-50/70'
+                          : 'border-slate-100 hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-medium text-slate-800 truncate min-w-0">
+                          {m.label}
+                        </span>
+                        <span className="tabular-nums font-semibold text-slate-600 shrink-0">
+                          {formatNumber(m.count)}
+                        </span>
+                      </div>
+                      <div className="mt-1 h-1 w-full bg-slate-100 rounded-full overflow-hidden">
+                        <div
+                          style={{ width: `${pct}%` }}
+                          className={`h-full rounded-full ${
+                            active ? 'bg-[#0F172A]' : 'bg-[#0369A1]'
+                          }`}
+                        />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
 
-          {/* 2. Yearly Bar Distribution */}
-          <div className="space-y-3">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-              <BarChart3 className="w-3.5 h-3.5 text-[#0369A1]" aria-hidden="true" />
-              <span>ปริมาณรายการรายปี (คลิกเพื่อกรองปี)</span>
+          {/* 2. Yearly Bar Chart (6 cols) */}
+          <div className="xl:col-span-6 flex flex-col justify-between bg-slate-50/70 rounded-lg border border-slate-200/80 p-2.5">
+            <div className="flex items-center justify-between text-[11px] font-bold text-slate-700 mb-1">
+              <span>จำนวนรายการแยกตามปี (คลิกแท่งเพื่อกรองปี)</span>
+              <span className="font-normal text-slate-600">2018 – 2026</span>
             </div>
-            <div className="grid grid-cols-9 gap-1.5 items-end h-32 pt-4 px-1 bg-slate-50/70 rounded-xl border border-slate-100 p-2.5">
+            <div className="grid grid-cols-9 gap-1.5 items-end h-28 pt-3">
               {years.map((y) => {
                 const heightPct = Math.max(10, Math.round((y.count / maxYearCount) * 100));
                 const active = filters.year === y.value;
@@ -145,12 +179,12 @@ export function AnalyticsOverview({ meta, filters, onUpdate }: AnalyticsOverview
                     title={`ปี ${y.label}: ${formatNumber(y.count)} รายการ • ${formatNumber(y.totalQty)} ถัง`}
                     className="h-full flex flex-col items-center justify-end gap-1 group cursor-pointer"
                   >
-                    <span className="text-[10px] tabular-nums text-slate-600 font-medium opacity-0 group-hover:opacity-100 transition-opacity">
+                    <span className="text-[10px] tabular-nums text-slate-700 font-semibold">
                       {y.count >= 1000 ? `${Math.round(y.count / 1000)}k` : y.count}
                     </span>
                     <div
                       style={{ height: `${heightPct}%` }}
-                      className={`w-full rounded-t-md transition-colors duration-150 ${
+                      className={`w-full max-w-[34px] rounded-t-md transition-colors ${
                         active
                           ? 'bg-[#0F172A]'
                           : 'bg-[#0369A1]/80 group-hover:bg-[#0369A1]'
@@ -161,51 +195,8 @@ export function AnalyticsOverview({ meta, filters, onUpdate }: AnalyticsOverview
                         active ? 'font-bold text-[#0F172A]' : 'text-slate-600'
                       }`}
                     >
-                      {y.value.slice(2)}
+                      {y.value}
                     </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* 3. Top 5 Cylinder Types */}
-          <div className="space-y-2.5">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-              <Layers className="w-3.5 h-3.5 text-[#0369A1]" aria-hidden="true" />
-              <span>Top 5 ชนิดถัง (คลิกเพื่อกรอง)</span>
-            </div>
-            <div className="space-y-2">
-              {topMaterials.map((m) => {
-                const pct = Math.max(4, Math.round((m.count / maxMatCount) * 100));
-                const active = filters.material === m.value;
-                return (
-                  <button
-                    key={m.value}
-                    type="button"
-                    onClick={() => onUpdate({ material: active ? '' : m.value, page: 1 })}
-                    className={`w-full text-left px-2.5 py-1.5 rounded-lg border transition-colors duration-150 cursor-pointer ${
-                      active
-                        ? 'border-[#0369A1] bg-sky-50/70'
-                        : 'border-transparent hover:bg-slate-50'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-medium text-slate-800 truncate min-w-0">
-                        {m.label}
-                      </span>
-                      <span className="tabular-nums text-[11px] font-semibold text-slate-600 shrink-0">
-                        {formatNumber(m.count)}
-                      </span>
-                    </div>
-                    <div className="mt-1 h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
-                      <div
-                        style={{ width: `${pct}%` }}
-                        className={`h-full rounded-full ${
-                          active ? 'bg-[#0F172A]' : 'bg-[#0369A1]'
-                        }`}
-                      />
-                    </div>
                   </button>
                 );
               })}
