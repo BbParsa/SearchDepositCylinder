@@ -182,6 +182,14 @@ def extract_sheet_rows(xlsx_path: str, sheet_name: str = TARGET_SHEET_NAME) -> d
         unit_val = clean_float(padded[25], None)
         is_opening = 1 if (customer_code is not None and document_number is None) else 0
 
+        raw_year = clean_str(padded[26])
+        if raw_year and (raw_year.startswith("=") or not raw_year.isdigit()):
+            raw_year = posting_date_iso[:4] if posting_date_iso else None
+
+        raw_doc_year = clean_str(padded[29])
+        if raw_doc_year and (raw_doc_year.startswith("=") or not raw_doc_year.isdigit()):
+            raw_doc_year = doc_date_iso[:4] if doc_date_iso else None
+
         rec: dict[str, Any] = {
             "excel_row_num": row_num,
             "is_opening_balance": is_opening,
@@ -213,10 +221,10 @@ def extract_sheet_rows(xlsx_path: str, sheet_name: str = TARGET_SHEET_NAME) -> d
             "remark": clean_str(padded[23]),
             "sales_division": clean_str(padded[24]),
             "deposit_unit_value": round(unit_val, 4) if unit_val is not None else None,
-            "year": clean_str(padded[26]),
+            "year": raw_year,
             "used_flag": clean_str(padded[27]),
             "return_ref": clean_str(padded[28]),
-            "doc_date_year": clean_str(padded[29]),
+            "doc_date_year": raw_doc_year,
         }
 
         c_hash = compute_row_content_hash(rec)

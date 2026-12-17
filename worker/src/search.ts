@@ -14,9 +14,21 @@ const SORT_COLUMN_MAP: Record<string, string> = {
   excel_row_num: 'd.excel_row_num',
 };
 
+const FTS_STOPWORDS = new Set([
+  'บจ',
+  'หจก',
+  'บริษัท',
+  'จำกัด',
+  'ค่ามัดจำ',
+  'ถังก๊าซ',
+  'thb',
+  'ea',
+]);
+
 /**
  * Converts user search text into a safe SQLite FTS5 MATCH query.
- * Strips FTS5 syntax characters and uses prefix matching per token.
+ * Strips FTS5 syntax characters, drops overly common standalone stopwords,
+ * and uses prefix matching per token.
  */
 export function buildFtsMatchQuery(raw: string): string | null {
   const cleaned = raw
@@ -30,14 +42,18 @@ export function buildFtsMatchQuery(raw: string): string | null {
     .filter((t) => t.length > 0);
 
   if (tokens.length === 0) return null;
+  if (tokens.length === 1 && FTS_STOPWORDS.has(tokens[0].toLowerCase())) {
+    return null;
+  }
   return tokens.map((t) => `"${t}"*`).join(' AND ');
 }
 
 /**
- * Escapes characters meaningful to SQLite GLOB so prefix queries use B-Tree indexes.
+ * Returns a safe SQLite GLOB prefix only when the alphanumeric token is >= 6 chars
+ * so short SAP prefixes like '400*' or '850*' never scan 130k–180k rows.
  */
 export function toSafeGlobPrefix(token: string): string | null {
-  if (!/^[A-Za-z0-9._-]+$/.test(token)) return null;
+  if (token.length < 6 || !/^[A-Za-z0-9._-]+$/.test(token)) return null;
   return `${token}*`;
 }
 
@@ -266,8 +282,11 @@ export async function buildWhereClause(
       bindings.push(...custCodes);
     }
 
-    // 2. B-Tree indexed prefix matches via GLOB (never LIKE, which causes full-table scan)
-    const globPrefix = toSafeGlobPrefix(rawQ.toUpperCase());
+    // 2. B-Tree indexed lookup: GLOB prefix only for >= 6-char codes, exact '=' for shorter codes
+    const upperToken = rawQ.toUpperCase();
+    const isSingleCode = /^[A-Za-z0-9._-]+$/.test(upperToken);
+    const globPrefix = toSafeGlobPrefix(upperToken);
+
     if (globPrefix) {
       orParts.push('d.document_number GLOB ?');
       bindings.push(globPrefix);
@@ -279,10 +298,22 @@ export async function buildWhereClause(
       bindings.push(globPrefix);
       orParts.push('d.reference_key_3 GLOB ?');
       bindings.push(globPrefix);
+    } else if (isSingleCode) {
+      orParts.push('d.document_number = ?');
+      bindings.push(upperToken);
+      orParts.push('d.billing_number_new = ?');
+      bindings.push(upperToken);
+      orParts.push('d.sale_order = ?');
+      bindings.push(upperToken);
+      orParts.push('d.mat_doc_new = ?');
+      bindings.push(upperToken);
+      orParts.push('d.reference_key_3 = ?');
+      bindings.push(upperToken);
     }
 
-    // 3. FTS5 search across all indexed text & reference columns
-    const ftsQuery = buildFtsMatchQuery(rawQ);
+    // 3. FTS5 search only when not already a pure >= 6-digit numeric SAP code
+    const isLongNumericCode = /^\d{6,}$/.test(rawQ);
+    const ftsQuery = isLongNumericCode ? null : buildFtsMatchQuery(rawQ);
     if (ftsQuery) {
       orParts.push(
         'd.id IN (SELECT rowid FROM deposits_fts WHERE deposits_fts MATCH ?)'
@@ -290,7 +321,10 @@ export async function buildWhereClause(
       bindings.push(ftsQuery);
     }
 
-    if (orParts.length > 0) {
+    // If query was purely a broad stopword with no matching conditions, return 0 rows cleanly
+    if (orParts.length === 0) {
+      clauses.push('1 = 0');
+    } else {
       clauses.push(`(${orParts.join(' OR ')})`);
     }
   }

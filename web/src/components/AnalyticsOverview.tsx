@@ -15,7 +15,9 @@ export function AnalyticsOverview({ meta, filters, onUpdate }: AnalyticsOverview
   if (!meta) return null;
 
   const divisions = meta.options.sales_division ?? [];
-  const years = [...(meta.options.year ?? [])].sort((a, b) => a.value.localeCompare(b.value));
+  const years = [...(meta.options.year ?? [])]
+    .filter((y) => /^\d{4}$/.test(y.value))
+    .sort((a, b) => a.value.localeCompare(b.value));
   const topMaterials = (meta.options.material ?? []).slice(0, 4);
 
   if (divisions.length === 0 && years.length === 0) return null;

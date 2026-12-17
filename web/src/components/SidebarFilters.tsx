@@ -32,7 +32,7 @@ export function SidebarFilters({
   const [searchInput, setSearchInput] = useState(filters.q);
   const [showDropdown, setShowDropdown] = useState(false);
   const [highlightIdx, setHighlightIdx] = useState(-1);
-  const boxRef = useRef<HTMLDivElement>(null);
+  const boxRef = useRef<HTMLFormElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -61,22 +61,6 @@ export function SidebarFilters({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  useEffect(() => {
-    const trimmedInput = searchInput.trim();
-    if (trimmedInput.length > 0 && trimmedInput.length < 3 && filters.q === '') {
-      return;
-    }
-    const timer = setTimeout(() => {
-      if (searchInput !== filters.q) {
-        onUpdate({
-          q: trimmedInput.length > 0 && trimmedInput.length < 3 ? '' : searchInput,
-          page: 1,
-        });
-      }
-    }, 450);
-    return () => clearTimeout(timer);
-  }, [searchInput]);
-
   const trimmed = searchInput.trim().toLowerCase();
   const matchedDealers = trimmed
     ? customers
@@ -102,6 +86,12 @@ export function SidebarFilters({
       customerLabel: `${d.customer_code} — ${d.customer_name}`,
       page: 1,
     });
+  };
+
+  const submitSearch = () => {
+    setShowDropdown(false);
+    setHighlightIdx(-1);
+    onUpdate({ q: searchInput.trim(), page: 1 });
   };
 
   const hasAnyFilter = Boolean(
@@ -151,72 +141,87 @@ export function SidebarFilters({
 
       {/* Scrollable Filter Controls */}
       <div className="flex-1 overflow-y-auto px-3.5 py-3.5 space-y-4">
-        {/* Omnibox */}
-        <div ref={boxRef} className="relative">
+        {/* Omnibox (Autocomplete is instant 0-read; full DB search runs on Enter or Search button) */}
+        <form
+          ref={boxRef}
+          onSubmit={(e) => {
+            e.preventDefault();
+            submitSearch();
+          }}
+          className="relative"
+        >
           <label
             htmlFor="omnibox-search"
             className="block text-[11px] font-semibold uppercase tracking-wider text-slate-300 mb-1.5"
           >
             ค้นหาอัจฉริยะ (กด /)
           </label>
-          <div className="relative">
-            <Search
-              className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-              aria-hidden="true"
-            />
-            <input
-              ref={inputRef}
-              id="omnibox-search"
-              type="text"
-              role="combobox"
-              aria-expanded={showDropdown && matchedDealers.length > 0 && !filters.customer}
-              aria-controls="dealer-autocomplete-list"
-              aria-autocomplete="list"
-              value={searchInput}
-              onFocus={() => setShowDropdown(true)}
-              onChange={(e) => {
-                setSearchInput(e.target.value);
-                setShowDropdown(true);
-              }}
-              onKeyDown={(e) => {
-                const listVisible = showDropdown && matchedDealers.length > 0 && !filters.customer;
-                if (e.key === 'ArrowDown' && listVisible) {
-                  e.preventDefault();
-                  setHighlightIdx((i) => (i + 1) % matchedDealers.length);
-                } else if (e.key === 'ArrowUp' && listVisible) {
-                  e.preventDefault();
-                  setHighlightIdx((i) => (i <= 0 ? matchedDealers.length - 1 : i - 1));
-                } else if (e.key === 'Escape') {
-                  setShowDropdown(false);
-                  setHighlightIdx(-1);
-                } else if (e.key === 'Enter') {
-                  if (listVisible && highlightIdx >= 0 && matchedDealers[highlightIdx]) {
-                    e.preventDefault();
-                    selectDealer(matchedDealers[highlightIdx]);
-                  } else {
-                    setShowDropdown(false);
-                    onUpdate({ q: searchInput, page: 1 });
-                  }
-                }
-              }}
-              placeholder="ชื่อร้าน, รหัส, Doc, Billing..."
-              className="w-full min-h-[38px] pl-9 pr-8 py-1.5 bg-slate-800/90 border border-slate-700 rounded-lg text-xs text-white placeholder:text-slate-400 focus:bg-slate-800 focus:border-sky-400 transition-colors"
-            />
-            {searchInput && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchInput('');
-                  onUpdate({ q: '', page: 1 });
-                  inputRef.current?.focus();
+          <div className="flex gap-1.5">
+            <div className="relative flex-1 min-w-0">
+              <Search
+                className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                ref={inputRef}
+                id="omnibox-search"
+                type="text"
+                role="combobox"
+                aria-expanded={showDropdown && matchedDealers.length > 0 && !filters.customer}
+                aria-controls="dealer-autocomplete-list"
+                aria-autocomplete="list"
+                value={searchInput}
+                onFocus={() => setShowDropdown(true)}
+                onChange={(e) => {
+                  setSearchInput(e.target.value);
+                  setShowDropdown(true);
                 }}
-                aria-label="ล้างคำค้นหา"
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white p-1 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" aria-hidden="true" />
-              </button>
-            )}
+                onKeyDown={(e) => {
+                  const listVisible = showDropdown && matchedDealers.length > 0 && !filters.customer;
+                  if (e.key === 'ArrowDown' && listVisible) {
+                    e.preventDefault();
+                    setHighlightIdx((i) => (i + 1) % matchedDealers.length);
+                  } else if (e.key === 'ArrowUp' && listVisible) {
+                    e.preventDefault();
+                    setHighlightIdx((i) => (i <= 0 ? matchedDealers.length - 1 : i - 1));
+                  } else if (e.key === 'Escape') {
+                    setShowDropdown(false);
+                    setHighlightIdx(-1);
+                  } else if (e.key === 'Enter') {
+                    if (listVisible && highlightIdx >= 0 && matchedDealers[highlightIdx]) {
+                      e.preventDefault();
+                      selectDealer(matchedDealers[highlightIdx]);
+                    }
+                  }
+                }}
+                placeholder="ชื่อร้าน หรือเลข Doc/Billing..."
+                className="w-full min-h-[38px] pl-8 pr-7 py-1.5 bg-slate-800/90 border border-slate-700 rounded-lg text-xs text-white placeholder:text-slate-400 focus:bg-slate-800 focus:border-sky-400 transition-colors"
+              />
+              {searchInput && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchInput('');
+                    if (filters.q) onUpdate({ q: '', page: 1 });
+                    inputRef.current?.focus();
+                  }}
+                  aria-label="ล้างคำค้นหา"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white p-1 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+            <button
+              type="submit"
+              className="min-h-[38px] px-2.5 rounded-lg bg-[#0369A1] hover:bg-sky-600 text-white text-xs font-semibold shrink-0 cursor-pointer transition-colors"
+            >
+              ค้นหา
+            </button>
           </div>
+          <p className="text-[10px] text-slate-400 mt-1">
+            พิมพ์ชื่อร้านเพื่อเลือก หรือกด Enter / ค้นหาสำหรับเลขเอกสาร
+          </p>
 
           {showDropdown && matchedDealers.length > 0 && !filters.customer && (
             <div className="absolute z-40 left-0 right-0 mt-1.5 bg-white text-slate-900 border border-slate-200 rounded-xl shadow-2xl overflow-hidden">
@@ -250,7 +255,7 @@ export function SidebarFilters({
               </ul>
             </div>
           )}
-        </div>
+        </form>
 
         {/* Division Segmented */}
         <div>
