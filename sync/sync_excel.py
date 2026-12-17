@@ -113,7 +113,7 @@ def post_json(
                 return json.loads(resp.read().decode("utf-8"))
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
             last_err = exc
-            if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 401, 403):
+            if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 401, 403, 429):
                 detail = exc.read().decode("utf-8", errors="ignore")
                 raise RuntimeError(f"API error {exc.code}: {detail}") from exc
             if attempt < retries:
