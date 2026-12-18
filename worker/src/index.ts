@@ -193,18 +193,21 @@ app.get('/api/deposits', async (c) => {
   const exactSummary =
     c.req.query('exactSummary') === '1' || c.req.query('exactSummary') === 'true';
 
-  const { whereSql, bindings } = await buildWhereClause(c.env.DB, params);
-  const orderSql = resolveSortClause(params.sortBy, params.sortDir);
+  const { whereSql, bindings, ftsHint } = await buildWhereClause(c.env.DB, params);
+  const forceWhereFirst = Boolean(params.q?.trim());
+  const orderSql = resolveSortClause(params.sortBy, params.sortDir, forceWhereFirst);
   const page = params.page ?? 1;
   const limit = params.limit ?? 50;
   const offset = (page - 1) * limit;
 
-  const broadHint = isBroadStopwordQuery(params.q)
-    ? 'คำค้นหานี้เป็นคำทั่วไปที่พบในรายการส่วนใหญ่ ระบบจึงไม่สแกนตารางทั้งหมดเพื่อประหยัดโควตา — กรุณาเลือก "ชนิดถัง (Material)" ที่แถบซ้าย หรือระบุชื่อร้าน/เลขเอกสารเพิ่มเติม'
-    : undefined;
+  const broadHint =
+    ftsHint ??
+    (isBroadStopwordQuery(params.q)
+      ? 'คำค้นหานี้เป็นคำทั่วไปที่พบในรายการส่วนใหญ่ ระบบจึงไม่สแกนตารางทั้งหมดเพื่อประหยัดโควตา — กรุณาเลือก "ชนิดถัง (Material)" ที่แถบซ้าย หรือระบุชื่อร้าน/เลขเอกสารเพิ่มเติม'
+      : undefined);
 
-  // Short-circuit 0-row broad stopword query without touching deposits table
-  if (whereSql === 'WHERE 1 = 0') {
+  // Short-circuit 0-row broad stopword / capped-FTS query without touching deposits table
+  if (whereSql === 'WHERE 1 = 0' || whereSql.includes(' AND 1 = 0') || whereSql.includes('(1 = 0)')) {
     const emptySummary = { count: 0, total_qty: 0, total_amount: 0, opening_count: 0 };
     return c.json({
       rows: [],
@@ -296,7 +299,7 @@ app.get('/api/deposits', async (c) => {
       pagination: null,
       summary: null,
       summarySkipped: true,
-      hint: broadHint && (rowsRes.results?.length ?? 0) === 0 ? broadHint : undefined,
+      hint: ftsHint ?? (broadHint && (rowsRes.results?.length ?? 0) === 0 ? broadHint : undefined),
     });
   }
 
@@ -370,7 +373,7 @@ app.get('/api/deposits', async (c) => {
     summary: totals,
     summaryExact: !summaryTruncated,
     summaryTruncated,
-    hint: broadHint && rows.length === 0 ? broadHint : undefined,
+    hint: ftsHint ?? (broadHint && rows.length === 0 ? broadHint : undefined),
   });
 });
 
@@ -386,7 +389,7 @@ function escapeCsvCell(val: unknown): string {
 app.get('/api/deposits/export', async (c) => {
   const params = parseFilterParams(c);
   const { whereSql, bindings } = await buildWhereClause(c.env.DB, params);
-  const orderSql = resolveSortClause(params.sortBy, params.sortDir);
+  const orderSql = resolveSortClause(params.sortBy, params.sortDir, Boolean(params.q?.trim()));
 
   const MAX_EXPORT = 25000;
   const rowsRes = await c.env.DB.prepare(

@@ -36,6 +36,8 @@ export default function App() {
   const lastRowTriggerRef = useRef<HTMLElement | null>(null);
   const lastFilterSigRef = useRef<string | null>(null);
   const depositsRef = useRef<DepositsResponse | null>(null);
+  const queryCacheRef = useRef<Map<string, DepositsResponse>>(new Map());
+  const cacheSyncStampRef = useRef<string>('');
 
   const getFilterSignature = (f: FilterState) =>
     JSON.stringify([
@@ -59,7 +61,13 @@ export default function App() {
         fetch('/api/customers?limit=500'),
       ]);
       if (metaRes.ok) {
-        setMeta(await metaRes.json());
+        const metaJson = (await metaRes.json()) as MetaResponse;
+        const stamp = metaJson.metadata?.last_synced_at ?? '';
+        if (stamp && stamp !== cacheSyncStampRef.current) {
+          queryCacheRef.current.clear();
+          cacheSyncStampRef.current = stamp;
+        }
+        setMeta(metaJson);
       }
       if (custRes.ok) {
         const cData = (await custRes.json()) as { customers: CustomerSummary[] };
@@ -78,12 +86,26 @@ export default function App() {
     async (
       currentFilters: FilterState,
       signal?: AbortSignal,
-      options?: { forceExactSummary?: boolean }
+      options?: { forceExactSummary?: boolean; bypassCache?: boolean }
     ) => {
       setLoading(true);
       setErrorMsg(null);
       try {
         const filterSig = getFilterSignature(currentFilters);
+        const baseQs = buildDepositsQueryString(
+          currentFilters as unknown as Record<string, string | number | boolean>
+        );
+        const cacheKey = `${cacheSyncStampRef.current}|${baseQs}|${options?.forceExactSummary ? '1' : '0'}`;
+        if (!options?.bypassCache) {
+          const cached = queryCacheRef.current.get(cacheKey);
+          if (cached) {
+            lastFilterSigRef.current = filterSig;
+            depositsRef.current = cached;
+            setDeposits(cached);
+            return;
+          }
+        }
+
         const prevDeposits = depositsRef.current;
         const canSkipSummary =
           !options?.forceExactSummary &&
@@ -126,6 +148,11 @@ export default function App() {
             },
           };
         }
+        if (queryCacheRef.current.size >= 30) {
+          const firstKey = queryCacheRef.current.keys().next().value;
+          if (firstKey) queryCacheRef.current.delete(firstKey);
+        }
+        queryCacheRef.current.set(cacheKey, merged);
         depositsRef.current = merged;
         setDeposits(merged);
       } catch (err) {

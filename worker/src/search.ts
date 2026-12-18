@@ -104,13 +104,30 @@ export function toSafeGlobPrefix(token: string): string | null {
   return `${token}*`;
 }
 
-export function resolveSortClause(sortBy?: string, sortDir?: string): string {
+/**
+ * Converts a >= 6-char alphanumeric SAP code prefix into explicit half-open ASCII
+ * bounds [gte, lt) so bound-parameter D1 queries always trigger B-Tree range scans
+ * instead of falling back to sequential index scans under ORDER BY + LIMIT.
+ */
+export function toPrefixRange(token: string): { gte: string; lt: string } | null {
+  if (token.length < 6 || !/^[A-Za-z0-9._-]+$/.test(token)) return null;
+  const lastCode = token.charCodeAt(token.length - 1);
+  const lt = token.slice(0, -1) + String.fromCharCode(lastCode + 1);
+  return { gte: token, lt };
+}
+
+export function resolveSortClause(
+  sortBy?: string,
+  sortDir?: string,
+  forceWhereFirst = false
+): string {
   const col = (sortBy && SORT_COLUMN_MAP[sortBy]) || 'd.posting_date_iso';
   const dir = sortDir === 'asc' ? 'ASC' : 'DESC';
+  const primary = forceWhereFirst ? `+${col}` : col;
   if (col === 'd.posting_date_iso') {
-    return `${col} ${dir}, d.id ${dir}`;
+    return `${primary} ${dir}, d.id ${dir}`;
   }
-  return `${col} ${dir}, d.posting_date_iso ${dir}, d.id ${dir}`;
+  return `${primary} ${dir}, d.posting_date_iso ${dir}, d.id ${dir}`;
 }
 
 export function hasActiveFilters(params: DepositFilterParams): boolean {
@@ -325,15 +342,16 @@ export async function tryFastSummaryLookup(
 
 /**
  * Builds parameterized SQL WHERE clause for deposit search.
- * Uses indexed B-Tree GLOB prefix scans (never full-table LIKE scans),
- * 332-row customer Thai substring lookup, and FTS5 full-text matches.
+ * Uses indexed B-Tree prefix ranges (>= ? AND < ?, never full-table LIKE/bound GLOB scans),
+ * 332-row customer Thai substring lookup, and bounded FTS5 full-text matches.
  */
 export async function buildWhereClause(
   db: D1Database,
   params: DepositFilterParams
-): Promise<{ whereSql: string; bindings: unknown[] }> {
+): Promise<{ whereSql: string; bindings: unknown[]; ftsHint?: string }> {
   const clauses: string[] = [];
   const bindings: unknown[] = [];
+  let ftsHint: string | undefined;
 
   if (params.customer?.trim()) {
     clauses.push('d.customer_code = ?');
@@ -393,38 +411,44 @@ export async function buildWhereClause(
   if (rawQ) {
     const orParts: string[] = [];
     const likeTerm = `%${rawQ}%`;
+    const hasPinnedCustomer = Boolean(params.customer?.trim());
 
-    // 1. Scan only 332 rows in customers_summary for accurate Thai substring matches
-    const matchedCustomers = await db
-      .prepare(
-        'SELECT customer_code FROM customers_summary WHERE customer_name LIKE ? OR customer_code LIKE ? LIMIT 50'
-      )
-      .bind(likeTerm, likeTerm)
-      .all<{ customer_code: string }>();
+    // 1. Scan only 332 rows in customers_summary when a customer isn't already pinned
+    let matchedCustomerCount = 0;
+    let custCodes: string[] = [];
+    if (!hasPinnedCustomer) {
+      const matchedCustomers = await db
+        .prepare(
+          'SELECT customer_code FROM customers_summary WHERE customer_name LIKE ? OR customer_code LIKE ? LIMIT 50'
+        )
+        .bind(likeTerm, likeTerm)
+        .all<{ customer_code: string }>();
 
-    const custCodes = (matchedCustomers.results ?? []).map((r) => r.customer_code);
-    if (custCodes.length > 0 && custCodes.length <= 40) {
-      const placeholders = custCodes.map(() => '?').join(', ');
-      orParts.push(`d.customer_code IN (${placeholders})`);
-      bindings.push(...custCodes);
+      custCodes = (matchedCustomers.results ?? []).map((r) => r.customer_code);
+      matchedCustomerCount = custCodes.length;
+      if (custCodes.length > 0 && custCodes.length <= 25) {
+        const placeholders = custCodes.map(() => '?').join(', ');
+        orParts.push(`d.customer_code IN (${placeholders})`);
+        bindings.push(...custCodes);
+      }
     }
 
-    // 2. B-Tree indexed lookup: GLOB prefix only for >= 6-char codes, exact '=' for shorter codes
+    // 2. B-Tree indexed lookup: half-open range (>= AND <) for >= 6-char codes, exact '=' for shorter codes
     const upperToken = rawQ.toUpperCase();
     const isSingleCode = /^[A-Za-z0-9._-]+$/.test(upperToken);
-    const globPrefix = toSafeGlobPrefix(upperToken);
+    const prefixRange = toPrefixRange(upperToken);
 
-    if (globPrefix) {
-      orParts.push('d.document_number GLOB ?');
-      bindings.push(globPrefix);
-      orParts.push('d.billing_number_new GLOB ?');
-      bindings.push(globPrefix);
-      orParts.push('d.sale_order GLOB ?');
-      bindings.push(globPrefix);
-      orParts.push('d.mat_doc_new GLOB ?');
-      bindings.push(globPrefix);
-      orParts.push('d.reference_key_3 GLOB ?');
-      bindings.push(globPrefix);
+    if (prefixRange) {
+      orParts.push('(d.document_number >= ? AND d.document_number < ?)');
+      bindings.push(prefixRange.gte, prefixRange.lt);
+      orParts.push('(d.billing_number_new >= ? AND d.billing_number_new < ?)');
+      bindings.push(prefixRange.gte, prefixRange.lt);
+      orParts.push('(d.sale_order >= ? AND d.sale_order < ?)');
+      bindings.push(prefixRange.gte, prefixRange.lt);
+      orParts.push('(d.mat_doc_new >= ? AND d.mat_doc_new < ?)');
+      bindings.push(prefixRange.gte, prefixRange.lt);
+      orParts.push('(d.reference_key_3 >= ? AND d.reference_key_3 < ?)');
+      bindings.push(prefixRange.gte, prefixRange.lt);
     } else if (isSingleCode) {
       orParts.push('d.document_number = ?');
       bindings.push(upperToken);
@@ -438,17 +462,41 @@ export async function buildWhereClause(
       bindings.push(upperToken);
     }
 
-    // 3. FTS5 search only when not already a pure >= 6-digit numeric SAP code
+    // 3. FTS5 search with safety cap (<= 3,000 FTS hits) so words like "แก๊ส" / "ค้า" / "ปิโตร"
+    // never materialize 13k–182k rowids or scan tens of thousands of deposit rows.
     const isLongNumericCode = /^\d{6,}$/.test(rawQ);
     const ftsQuery = isLongNumericCode ? null : buildFtsMatchQuery(rawQ);
     if (ftsQuery) {
-      orParts.push(
-        'd.id IN (SELECT rowid FROM deposits_fts WHERE deposits_fts MATCH ?)'
-      );
-      bindings.push(ftsQuery);
+      const FTS_SAFE_CAP = 3000;
+      const ftsProbe = await db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM deposits_fts WHERE deposits_fts MATCH ? LIMIT ${FTS_SAFE_CAP + 1})`
+        )
+        .bind(ftsQuery)
+        .first<{ cnt: number }>()
+        .catch(() => ({ cnt: 1 }));
+
+      const ftsCount = Number(ftsProbe?.cnt ?? 0);
+      if (ftsCount > 0 && ftsCount <= FTS_SAFE_CAP) {
+        orParts.push(
+          'd.id IN (SELECT rowid FROM deposits_fts WHERE deposits_fts MATCH ?)'
+        );
+        bindings.push(ftsQuery);
+      } else if (ftsCount > FTS_SAFE_CAP) {
+        if (hasPinnedCustomer) {
+          orParts.push('(d.description LIKE ? OR d.remark LIKE ?)');
+          bindings.push(likeTerm, likeTerm);
+        } else if (matchedCustomerCount > 25) {
+          ftsHint = `คำว่า "${rawQ}" พบในผู้แทนฯ และรายการจำนวนมาก กรุณาพิมพ์ชื่อร้านให้เจาะจงขึ้น หรือเลือกผู้แทนฯ จากรายการแนะนำด้านซ้ายเพื่อประหยัดโควตา`;
+        } else if (custCodes.length > 0) {
+          ftsHint = `คำว่า "${rawQ}" พบในรายละเอียดถังจำนวนมาก ระบบจึงแสดงเฉพาะผู้แทนฯ ${custCodes.length} รายที่ชื่อตรงกันเพื่อประหยัดโควตา`;
+        } else {
+          ftsHint = `คำว่า "${rawQ}" พบเกิน ${FTS_SAFE_CAP.toLocaleString()} รายการ กรุณาระบุคำค้นให้เจาะจงขึ้น หรือใช้ตัวกรองด้านซ้ายเพื่อประหยัดโควตา`;
+        }
+      }
     }
 
-    // If query was purely a broad stopword with no matching conditions, return 0 rows cleanly
+    // If query matched no safe conditions, return 0 rows cleanly
     if (orParts.length === 0) {
       clauses.push('1 = 0');
     } else {
@@ -457,5 +505,5 @@ export async function buildWhereClause(
   }
 
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  return { whereSql, bindings };
+  return { whereSql, bindings, ftsHint };
 }

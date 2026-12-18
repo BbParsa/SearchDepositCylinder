@@ -4,6 +4,7 @@ import {
   hasActiveFilters,
   isBroadStopwordQuery,
   resolveSortClause,
+  toPrefixRange,
   toSafeGlobPrefix,
   tryFastSummaryLookup,
 } from '../src/search';
@@ -77,9 +78,19 @@ describe('search helpers', () => {
     expect(toSafeGlobPrefix('400001*')).toBeNull();
   });
 
-  it('whitelists sort columns to prevent SQL injection', () => {
+  it('builds safe half-open ASCII range bounds and forces WHERE-first sorting when requested', () => {
+    expect(toPrefixRange('4000014329')).toEqual({ gte: '4000014329', lt: '400001432:' });
+    expect(toPrefixRange('850101')).toEqual({ gte: '850101', lt: '850102' });
+    expect(toPrefixRange('400')).toBeNull();
+    expect(toPrefixRange('ร้าน')).toBeNull();
     expect(resolveSortClause('total_amount', 'asc')).toBe(
       'd.total_amount ASC, d.posting_date_iso ASC, d.id ASC'
+    );
+    expect(resolveSortClause('posting_date_iso', 'desc', true)).toBe(
+      '+d.posting_date_iso DESC, d.id DESC'
+    );
+    expect(resolveSortClause('total_amount', 'asc', true)).toBe(
+      '+d.total_amount ASC, d.posting_date_iso ASC, d.id ASC'
     );
     expect(resolveSortClause('DROP TABLE deposits;--', 'desc')).toBe(
       'd.posting_date_iso DESC, d.id DESC'
