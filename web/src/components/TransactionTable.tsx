@@ -19,6 +19,7 @@ interface TransactionTableProps {
   loading: boolean;
   filters: FilterState;
   onUpdate: (patch: Partial<FilterState>) => void;
+  onComputeExactSummary?: () => void;
   onSelectRow: (row: DepositRow, triggerEl?: HTMLElement | null) => void;
 }
 
@@ -38,6 +39,7 @@ export function TransactionTable({
   loading,
   filters,
   onUpdate,
+  onComputeExactSummary,
   onSelectRow,
 }: TransactionTableProps) {
   const toggleSort = (colKey: string) => {
@@ -52,6 +54,7 @@ export function TransactionTable({
   const rows = data?.rows ?? [];
   const summary = data?.summary;
   const pagination = data?.pagination;
+  const summaryTruncated = Boolean(data?.summaryTruncated);
   const showSkeleton = loading && rows.length === 0;
 
   return (
@@ -62,7 +65,9 @@ export function TransactionTable({
           <div>
             <div className="text-[11px] font-medium text-slate-600">รายการที่พบตามตัวกรอง</div>
             <div className="text-lg font-bold text-[#0F172A] tabular-nums">
-              {summary ? formatNumber(summary.count) : '—'}{' '}
+              {summary
+                ? `${formatNumber(summary.count)}${summaryTruncated ? '+' : ''}`
+                : '—'}{' '}
               <span className="text-xs font-normal text-slate-600">รายการ</span>
             </div>
           </div>
@@ -72,12 +77,23 @@ export function TransactionTable({
         </div>
 
         <div className="bg-white rounded-xl border border-slate-200 px-3.5 py-2.5 shadow-xs flex items-center justify-between gap-3">
-          <div>
+          <div className="min-w-0">
             <div className="text-[11px] font-medium text-slate-600">ผลรวมจำนวนถัง (Quantity)</div>
-            <div className="text-lg font-bold text-[#0369A1] tabular-nums">
-              {summary ? formatNumber(summary.total_qty) : '—'}{' '}
-              <span className="text-xs font-normal text-slate-600">EA</span>
-            </div>
+            {summaryTruncated ? (
+              <button
+                type="button"
+                disabled={loading || !onComputeExactSummary}
+                onClick={onComputeExactSummary}
+                className="mt-1 inline-flex items-center px-2.5 py-1 rounded-md bg-sky-50 hover:bg-sky-100 border border-sky-200 text-[#0369A1] text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                คำนวณยอดรวมทั้งหมด
+              </button>
+            ) : (
+              <div className="text-lg font-bold text-[#0369A1] tabular-nums">
+                {summary ? formatNumber(summary.total_qty) : '—'}{' '}
+                <span className="text-xs font-normal text-slate-600">EA</span>
+              </div>
+            )}
           </div>
           <span className="w-8 h-8 rounded-lg bg-sky-50 text-[#0369A1] flex items-center justify-center shrink-0">
             <Package className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
@@ -85,16 +101,22 @@ export function TransactionTable({
         </div>
 
         <div className="bg-white rounded-xl border border-slate-200 px-3.5 py-2.5 shadow-xs flex items-center justify-between gap-3">
-          <div>
+          <div className="min-w-0">
             <div className="text-[11px] font-medium text-slate-600">ผลรวมเงินมัดจำ (Total Amount)</div>
-            <div
-              className={`text-lg font-bold tabular-nums ${
-                (summary?.total_amount ?? 0) < 0 ? 'text-[#DC2626]' : 'text-[#047857]'
-              }`}
-            >
-              {summary ? formatCurrency(summary.total_amount) : '—'}{' '}
-              <span className="text-xs font-normal text-slate-600">บาท</span>
-            </div>
+            {summaryTruncated ? (
+              <div className="text-xs text-slate-500 mt-1">
+                พบเกิน {formatNumber(summary?.count ?? 2000)} รายการ (ซ่อนผลรวมเพื่อประหยัดโควตา)
+              </div>
+            ) : (
+              <div
+                className={`text-lg font-bold tabular-nums ${
+                  (summary?.total_amount ?? 0) < 0 ? 'text-[#DC2626]' : 'text-[#047857]'
+                }`}
+              >
+                {summary ? formatCurrency(summary.total_amount) : '—'}{' '}
+                <span className="text-xs font-normal text-slate-600">บาท</span>
+              </div>
+            )}
           </div>
           <span className="w-8 h-8 rounded-lg bg-emerald-50 text-[#047857] flex items-center justify-center shrink-0">
             <Wallet className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
@@ -353,9 +375,15 @@ export function TransactionTable({
           <div className="px-3.5 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-2.5 text-xs text-slate-700">
             <div className="flex flex-wrap items-center justify-center gap-2">
               <span className="tabular-nums">
-                หน้า <strong className="text-slate-900">{formatNumber(pagination.page)}</strong> /{' '}
-                <strong className="text-slate-900">{formatNumber(pagination.totalPages)}</strong> (รวม{' '}
-                {formatNumber(pagination.total)} รายการ)
+                หน้า <strong className="text-slate-900">{formatNumber(pagination.page)}</strong>{' '}
+                {summaryTruncated ? (
+                  <>(มากกว่า {formatNumber(summary?.count ?? 2000)} รายการ)</>
+                ) : (
+                  <>
+                    / <strong className="text-slate-900">{formatNumber(pagination.totalPages)}</strong>{' '}
+                    (รวม {formatNumber(pagination.total)} รายการ)
+                  </>
+                )}
               </span>
               <select
                 aria-label="จำนวนแถวต่อหน้า"
@@ -400,7 +428,7 @@ export function TransactionTable({
               <button
                 type="button"
                 aria-label="หน้าสุดท้าย"
-                disabled={pagination.page >= pagination.totalPages}
+                disabled={summaryTruncated || pagination.page >= pagination.totalPages}
                 onClick={() => onUpdate({ page: pagination.totalPages })}
                 className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-md border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
               >

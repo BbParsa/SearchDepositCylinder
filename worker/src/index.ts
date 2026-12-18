@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import {
   buildWhereClause,
   hasActiveFilters,
+  isBroadStopwordQuery,
   resolveSortClause,
   tryFastSummaryLookup,
 } from './search';
@@ -187,21 +188,44 @@ app.get('/api/customers', async (c) => {
 
 app.get('/api/deposits', async (c) => {
   const params = parseFilterParams(c);
+  const skipSummary =
+    c.req.query('skipSummary') === '1' || c.req.query('skipSummary') === 'true';
+  const exactSummary =
+    c.req.query('exactSummary') === '1' || c.req.query('exactSummary') === 'true';
+
   const { whereSql, bindings } = await buildWhereClause(c.env.DB, params);
   const orderSql = resolveSortClause(params.sortBy, params.sortDir);
   const page = params.page ?? 1;
   const limit = params.limit ?? 50;
   const offset = (page - 1) * limit;
 
-  const rowsPromise = c.env.DB.prepare(
-    `SELECT d.*
-     FROM deposits d
-     ${whereSql}
-     ORDER BY ${orderSql}
-     LIMIT ? OFFSET ?`
-  )
-    .bind(...bindings, limit, offset)
-    .all<DepositRow>();
+  const broadHint = isBroadStopwordQuery(params.q)
+    ? 'คำค้นหานี้เป็นคำทั่วไปที่พบในรายการส่วนใหญ่ ระบบจึงไม่สแกนตารางทั้งหมดเพื่อประหยัดโควตา — กรุณาเลือก "ชนิดถัง (Material)" ที่แถบซ้าย หรือระบุชื่อร้าน/เลขเอกสารเพิ่มเติม'
+    : undefined;
+
+  // Short-circuit 0-row broad stopword query without touching deposits table
+  if (whereSql === 'WHERE 1 = 0') {
+    const emptySummary = { count: 0, total_qty: 0, total_amount: 0, opening_count: 0 };
+    return c.json({
+      rows: [],
+      pagination: { page, limit, total: 0, totalPages: 1 },
+      summary: emptySummary,
+      summaryExact: true,
+      summaryTruncated: false,
+      hint: broadHint,
+    });
+  }
+
+  const runRowsQuery = () =>
+    c.env.DB.prepare(
+      `SELECT d.*
+       FROM deposits d
+       ${whereSql}
+       ORDER BY ${orderSql}
+       LIMIT ? OFFSET ?`
+    )
+      .bind(...bindings, limit, offset)
+      .all<DepositRow>();
 
   let totals: {
     count: number;
@@ -212,7 +236,7 @@ app.get('/api/deposits', async (c) => {
 
   if (!hasActiveFilters(params)) {
     const [rowsRes, metaRes] = await Promise.all([
-      rowsPromise,
+      runRowsQuery(),
       c.env.DB.prepare(
         "SELECT key, value FROM sync_metadata WHERE key IN ('total_rows', 'total_qty', 'total_amount', 'opening_count')"
       ).all<{ key: string; value: string }>(),
@@ -234,12 +258,23 @@ app.get('/api/deposits', async (c) => {
         totalPages: Math.max(1, Math.ceil(totals.count / limit)),
       },
       summary: totals,
+      summaryExact: true,
+      summaryTruncated: false,
     });
   }
 
   const fastSummary = await tryFastSummaryLookup(c.env.DB, params);
   if (fastSummary) {
-    const rowsRes = await rowsPromise;
+    if (fastSummary.count === 0) {
+      return c.json({
+        rows: [],
+        pagination: { page, limit, total: 0, totalPages: 1 },
+        summary: fastSummary,
+        summaryExact: true,
+        summaryTruncated: false,
+      });
+    }
+    const rowsRes = await runRowsQuery();
     return c.json({
       rows: rowsRes.results ?? [],
       pagination: {
@@ -249,20 +284,46 @@ app.get('/api/deposits', async (c) => {
         totalPages: Math.max(1, Math.ceil(fastSummary.count / limit)),
       },
       summary: fastSummary,
+      summaryExact: true,
+      summaryTruncated: false,
     });
   }
 
-  const [rowsRes, aggRes] = await Promise.all([
-    rowsPromise,
-    c.env.DB.prepare(
-      `SELECT
+  if (skipSummary) {
+    const rowsRes = await runRowsQuery();
+    return c.json({
+      rows: rowsRes.results ?? [],
+      pagination: null,
+      summary: null,
+      summarySkipped: true,
+      hint: broadHint && (rowsRes.results?.length ?? 0) === 0 ? broadHint : undefined,
+    });
+  }
+
+  const SUMMARY_PROBE_LIMIT = 2000;
+  const aggSql = exactSummary
+    ? `SELECT
          COUNT(*) AS count,
          COALESCE(SUM(d.quantity), 0) AS total_qty,
          COALESCE(SUM(d.total_amount), 0) AS total_amount,
          SUM(CASE WHEN d.is_opening_balance = 1 THEN 1 ELSE 0 END) AS opening_count
        FROM deposits d
        ${whereSql}`
-    )
+    : `SELECT
+         COUNT(*) AS count,
+         COALESCE(SUM(quantity), 0) AS total_qty,
+         COALESCE(SUM(total_amount), 0) AS total_amount,
+         SUM(CASE WHEN is_opening_balance = 1 THEN 1 ELSE 0 END) AS opening_count
+       FROM (
+         SELECT d.quantity, d.total_amount, d.is_opening_balance
+         FROM deposits d
+         ${whereSql}
+         LIMIT ${SUMMARY_PROBE_LIMIT + 1}
+       )`;
+
+  const [rowsRes, aggRes] = await Promise.all([
+    runRowsQuery(),
+    c.env.DB.prepare(aggSql)
       .bind(...bindings)
       .first<{
         count: number;
@@ -272,17 +333,44 @@ app.get('/api/deposits', async (c) => {
       }>(),
   ]);
 
-  totals = aggRes ?? { count: 0, total_qty: 0, total_amount: 0, opening_count: 0 };
+  const rows = rowsRes.results ?? [];
+  const rawCount = Number(aggRes?.count ?? 0);
+  const summaryTruncated = !exactSummary && rawCount > SUMMARY_PROBE_LIMIT;
+
+  if (summaryTruncated) {
+    totals = {
+      count: SUMMARY_PROBE_LIMIT,
+      total_qty: 0,
+      total_amount: 0,
+      opening_count: 0,
+    };
+  } else {
+    totals = {
+      count: rawCount,
+      total_qty: Number(aggRes?.total_qty ?? 0),
+      total_amount: Number(aggRes?.total_amount ?? 0),
+      opening_count: Number(aggRes?.opening_count ?? 0),
+    };
+  }
+
+  const totalForPaging = summaryTruncated
+    ? rows.length === limit
+      ? Math.max(SUMMARY_PROBE_LIMIT + 1, offset + rows.length + 1)
+      : offset + rows.length
+    : totals.count;
 
   return c.json({
-    rows: rowsRes.results ?? [],
+    rows,
     pagination: {
       page,
       limit,
-      total: totals.count,
-      totalPages: Math.max(1, Math.ceil(totals.count / limit)),
+      total: totalForPaging,
+      totalPages: Math.max(1, Math.ceil(totalForPaging / limit)),
     },
     summary: totals,
+    summaryExact: !summaryTruncated,
+    summaryTruncated,
+    hint: broadHint && rows.length === 0 ? broadHint : undefined,
   });
 });
 

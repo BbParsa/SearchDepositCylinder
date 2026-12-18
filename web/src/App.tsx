@@ -34,6 +34,23 @@ export default function App() {
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const lastRowTriggerRef = useRef<HTMLElement | null>(null);
+  const lastFilterSigRef = useRef<string | null>(null);
+  const depositsRef = useRef<DepositsResponse | null>(null);
+
+  const getFilterSignature = (f: FilterState) =>
+    JSON.stringify([
+      f.q,
+      f.customer,
+      f.salesDivision,
+      f.salesArea,
+      f.year,
+      f.docType,
+      f.material,
+      f.dateFrom,
+      f.dateTo,
+      f.onlyReturn,
+      f.openingMode,
+    ]);
 
   const loadMetaAndCustomers = useCallback(async () => {
     try {
@@ -57,26 +74,61 @@ export default function App() {
     loadMetaAndCustomers();
   }, [loadMetaAndCustomers]);
 
-  const fetchDeposits = useCallback(async (currentFilters: FilterState, signal?: AbortSignal) => {
-    setLoading(true);
-    setErrorMsg(null);
-    try {
-      const qs = buildDepositsQueryString(
-        currentFilters as unknown as Record<string, string | number | boolean>
-      );
-      const res = await fetch(`/api/deposits?${qs}`, { signal });
-      if (!res.ok) {
-        const errBody = (await res.json().catch(() => null)) as
-          | { error?: string; message?: string }
-          | null;
-        if (res.status === 429 && errBody?.message) {
-          throw new Error(errBody.message);
+  const fetchDeposits = useCallback(
+    async (
+      currentFilters: FilterState,
+      signal?: AbortSignal,
+      options?: { forceExactSummary?: boolean }
+    ) => {
+      setLoading(true);
+      setErrorMsg(null);
+      try {
+        const filterSig = getFilterSignature(currentFilters);
+        const prevDeposits = depositsRef.current;
+        const canSkipSummary =
+          !options?.forceExactSummary &&
+          prevDeposits?.summary != null &&
+          prevDeposits?.pagination != null &&
+          lastFilterSigRef.current === filterSig;
+
+        const qs = buildDepositsQueryString({
+          ...(currentFilters as unknown as Record<string, string | number | boolean>),
+          ...(canSkipSummary ? { skipSummary: 1 } : {}),
+          ...(options?.forceExactSummary ? { exactSummary: 1 } : {}),
+        });
+        const res = await fetch(`/api/deposits?${qs}`, { signal });
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => null)) as
+            | { error?: string; message?: string }
+            | null;
+          if (res.status === 429 && errBody?.message) {
+            throw new Error(errBody.message);
+          }
+          throw new Error(`HTTP ${res.status}`);
         }
-        throw new Error(`HTTP ${res.status}`);
-      }
-      const json = (await res.json()) as DepositsResponse;
-      setDeposits(json);
-    } catch (err) {
+        const json = (await res.json()) as DepositsResponse;
+        lastFilterSigRef.current = filterSig;
+
+        let merged = json;
+        if (json.summarySkipped && prevDeposits?.summary && prevDeposits?.pagination) {
+          const total = prevDeposits.pagination.total;
+          const totalPages = Math.max(1, Math.ceil(total / currentFilters.limit));
+          merged = {
+            ...json,
+            summary: prevDeposits.summary,
+            summaryExact: prevDeposits.summaryExact,
+            summaryTruncated: prevDeposits.summaryTruncated,
+            pagination: {
+              page: currentFilters.page,
+              limit: currentFilters.limit,
+              total,
+              totalPages,
+            },
+          };
+        }
+        depositsRef.current = merged;
+        setDeposits(merged);
+      } catch (err) {
       if ((err as Error).name !== 'AbortError') {
         const message = (err as Error).message;
         setErrorMsg(
@@ -325,6 +377,16 @@ export default function App() {
                 </div>
               )}
 
+              {deposits?.hint && (
+                <div
+                  role="status"
+                  className="bg-amber-50 border border-amber-200 text-amber-900 text-xs font-medium px-3.5 py-2.5 rounded-xl flex items-center gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" aria-hidden="true" />
+                  <span>{deposits.hint}</span>
+                </div>
+              )}
+
               <AnalyticsOverview meta={meta} filters={filters} onUpdate={updateFilters} />
 
               <TransactionTable
@@ -332,6 +394,9 @@ export default function App() {
                 loading={loading}
                 filters={filters}
                 onUpdate={updateFilters}
+                onComputeExactSummary={() =>
+                  fetchDeposits(filters, undefined, { forceExactSummary: true })
+                }
                 onSelectRow={(row, triggerEl) => {
                   lastRowTriggerRef.current = triggerEl ?? null;
                   setSelectedRow(row);

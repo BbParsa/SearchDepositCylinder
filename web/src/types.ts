@@ -91,13 +91,17 @@ export interface DepositsResponse {
     limit: number;
     total: number;
     totalPages: number;
-  };
+  } | null;
   summary: {
     count: number;
     total_qty: number;
     total_amount: number;
     opening_count: number;
-  };
+  } | null;
+  summaryExact?: boolean;
+  summaryTruncated?: boolean;
+  summarySkipped?: boolean;
+  hint?: string;
 }
 
 export interface FilterState {

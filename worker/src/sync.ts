@@ -195,6 +195,26 @@ export async function rebuildFilterOptionsAndMeta(
       FROM deposits WHERE material_code IS NOT NULL AND material_code != ''
       GROUP BY material_code
     `),
+    db.prepare('DELETE FROM filter_cube'),
+    db.prepare(`
+      INSERT INTO filter_cube (
+        sales_division, sales_area, year, doc_type, material_code,
+        is_opening_balance, has_return, row_count, total_qty, total_amount
+      )
+      SELECT
+        COALESCE(sales_division, ''),
+        COALESCE(sales_area, ''),
+        COALESCE(year, ''),
+        COALESCE(doc_type, ''),
+        COALESCE(material_code, ''),
+        COALESCE(is_opening_balance, 0),
+        CASE WHEN return_ref IS NOT NULL AND return_ref != '' THEN 1 ELSE 0 END,
+        COUNT(*),
+        COALESCE(SUM(quantity), 0),
+        COALESCE(SUM(total_amount), 0)
+      FROM deposits
+      GROUP BY 1, 2, 3, 4, 5, 6, 7
+    `),
   ]);
 
   const stats = await db
@@ -675,6 +695,104 @@ async function applyIncrementalSummaries(
       await db.batch(optStmts.slice(i, i + 50));
     }
     await db.prepare('DELETE FROM filter_options WHERE row_count <= 0').run();
+  }
+
+  // 2b. Apply delta updates to filter_cube (0 table scans on deposits)
+  const cubeDeltas = new Map<
+    string,
+    {
+      salesDivision: string;
+      salesArea: string;
+      year: string;
+      docType: string;
+      materialCode: string;
+      isOpening: number;
+      hasReturn: number;
+      count: number;
+      qty: number;
+      amt: number;
+    }
+  >();
+  const addCubeDelta = (
+    r: {
+      sales_division?: string | null;
+      sales_area?: string | null;
+      year?: string | null;
+      doc_type?: string | null;
+      material_code?: string | null;
+      is_opening_balance?: number | null;
+      return_ref?: string | null;
+      quantity?: number | null;
+      total_amount?: number | null;
+    },
+    sign: 1 | -1
+  ) => {
+    const salesDivision = r.sales_division ?? '';
+    const salesArea = r.sales_area ?? '';
+    const year = r.year ?? '';
+    const docType = r.doc_type ?? '';
+    const materialCode = r.material_code ?? '';
+    const isOpening = r.is_opening_balance ? 1 : 0;
+    const hasReturn = r.return_ref ? 1 : 0;
+    const key = `${salesDivision}\x1f${salesArea}\x1f${year}\x1f${docType}\x1f${materialCode}\x1f${isOpening}\x1f${hasReturn}`;
+    const entry = cubeDeltas.get(key) ?? {
+      salesDivision,
+      salesArea,
+      year,
+      docType,
+      materialCode,
+      isOpening,
+      hasReturn,
+      count: 0,
+      qty: 0,
+      amt: 0,
+    };
+    entry.count += sign;
+    entry.qty += sign * Number(r.quantity ?? 0);
+    entry.amt += sign * Number(r.total_amount ?? 0);
+    cubeDeltas.set(key, entry);
+  };
+
+  for (const r of removedRows) addCubeDelta(r, -1);
+  for (const r of addedRows) addCubeDelta(r, 1);
+
+  const cubeStmts: D1PreparedStatement[] = [];
+  for (const d of cubeDeltas.values()) {
+    if (d.count === 0 && d.qty === 0 && d.amt === 0) continue;
+    cubeStmts.push(
+      db
+        .prepare(
+          `INSERT INTO filter_cube (
+             sales_division, sales_area, year, doc_type, material_code,
+             is_opening_balance, has_return, row_count, total_qty, total_amount
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(
+             sales_division, sales_area, year, doc_type, material_code, is_opening_balance, has_return
+           ) DO UPDATE SET
+             row_count = MAX(0, filter_cube.row_count + excluded.row_count),
+             total_qty = filter_cube.total_qty + excluded.total_qty,
+             total_amount = filter_cube.total_amount + excluded.total_amount`
+        )
+        .bind(
+          d.salesDivision,
+          d.salesArea,
+          d.year,
+          d.docType,
+          d.materialCode,
+          d.isOpening,
+          d.hasReturn,
+          d.count,
+          d.qty,
+          d.amt
+        )
+    );
+  }
+  if (cubeStmts.length > 0) {
+    for (let i = 0; i < cubeStmts.length; i += 50) {
+      await db.batch(cubeStmts.slice(i, i + 50));
+    }
+    await db.prepare('DELETE FROM filter_cube WHERE row_count <= 0').run();
   }
 
   // 3. Apply delta updates to global sync_metadata counters (0 table scans)

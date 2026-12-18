@@ -17,35 +17,82 @@ const SORT_COLUMN_MAP: Record<string, string> = {
 const FTS_STOPWORDS = new Set([
   'บจ',
   'หจก',
+  'บจก',
   'บริษัท',
   'จำกัด',
   'ค่ามัดจำ',
+  'ค่ามัดจำถังก๊าซ',
   'ถังก๊าซ',
+  'ถัง',
+  'ก๊าซ',
+  'วาล์วมือหมุน',
+  'วาล์ว',
+  'มือหมุน',
+  'แคมปิ้ง',
+  'เปิด',
+  'ปิด',
+  'ในตัว',
+  'กก',
+  '4กก',
+  '7กก',
+  '15กก',
+  '48กก',
+  '4',
+  '7',
+  '15',
+  '48',
   'thb',
   'ea',
 ]);
 
-/**
- * Converts user search text into a safe SQLite FTS5 MATCH query.
- * Strips FTS5 syntax characters, drops overly common standalone stopwords,
- * and uses prefix matching per token.
- */
-export function buildFtsMatchQuery(raw: string): string | null {
+const CYLINDER_NOISE_WORDS = new Set([
+  'ค่ามัดจำ',
+  'ค่ามัดจำถังก๊าซ',
+  'ถังก๊าซ',
+  'วาล์วมือหมุน',
+  'วาล์ว',
+  'มือหมุน',
+  'แคมปิ้ง',
+  'ในตัว',
+  'กก',
+]);
+
+function tokenizeSearchText(raw: string): string[] {
   const cleaned = raw
     .replace(/["'*():^|{}\[\]\\/+~<>.,=-]/g, ' ')
     .trim();
-  if (!cleaned) return null;
-
-  const tokens = cleaned
+  if (!cleaned) return [];
+  return cleaned
     .split(/\s+/)
     .map((t) => t.trim())
     .filter((t) => t.length > 0);
+}
 
+/**
+ * Returns true when non-empty query text consists strictly of broad stopwords
+ * (e.g. "วาล์วมือหมุน", "แคมปิ้ง", "15") that match 40k–180k boilerplate rows.
+ */
+export function isBroadStopwordQuery(raw?: string): boolean {
+  if (!raw?.trim()) return false;
+  const tokens = tokenizeSearchText(raw);
+  return tokens.length > 0 && tokens.every((t) => FTS_STOPWORDS.has(t.toLowerCase()));
+}
+
+/**
+ * Converts user search text into a safe SQLite FTS5 MATCH query.
+ * Strips FTS5 syntax characters, drops overly common standalone/noise stopwords,
+ * and uses prefix matching per token.
+ */
+export function buildFtsMatchQuery(raw: string): string | null {
+  const tokens = tokenizeSearchText(raw);
   if (tokens.length === 0) return null;
-  if (tokens.length === 1 && FTS_STOPWORDS.has(tokens[0].toLowerCase())) {
+  if (tokens.every((t) => FTS_STOPWORDS.has(t.toLowerCase()))) {
     return null;
   }
-  return tokens.map((t) => `"${t}"*`).join(' AND ');
+  // Keep meaningful tokens when paired with high-frequency cylinder boilerplate words
+  const narrowed = tokens.filter((t) => !CYLINDER_NOISE_WORDS.has(t.toLowerCase()));
+  const finalTokens = narrowed.length > 0 ? narrowed : tokens;
+  return finalTokens.map((t) => `"${t}"*`).join(' AND ');
 }
 
 /**
@@ -95,12 +142,7 @@ export async function tryFastSummaryLookup(
   total_amount: number;
   opening_count: number;
 } | null> {
-  if (
-    params.q?.trim() ||
-    params.dateFrom?.trim() ||
-    params.dateTo?.trim() ||
-    params.onlyReturn
-  ) {
+  if (params.q?.trim() || params.dateFrom?.trim() || params.dateTo?.trim()) {
     return null;
   }
 
@@ -113,7 +155,12 @@ export async function tryFastSummaryLookup(
   if (params.material?.trim()) activeSingle.push(['material', params.material.trim()]);
 
   // Fast path for openingMode=opening or openingMode=movement with no other filters
-  if (activeSingle.length === 0 && params.openingMode && params.openingMode !== 'all') {
+  if (
+    !params.onlyReturn &&
+    activeSingle.length === 0 &&
+    params.openingMode &&
+    params.openingMode !== 'all'
+  ) {
     const meta = await db
       .prepare(
         "SELECT key, value FROM sync_metadata WHERE key IN ('total_rows', 'total_qty', 'total_amount', 'opening_count', 'opening_qty', 'opening_amount')"
@@ -142,58 +189,138 @@ export async function tryFastSummaryLookup(
     };
   }
 
-  if (params.openingMode && params.openingMode !== 'all') return null;
-  if (activeSingle.length !== 1) return null;
-  const [kind, val] = activeSingle[0];
-
-  if (kind === 'customer') {
-    const row = await db
-      .prepare('SELECT tx_count, net_qty, net_amount FROM customers_summary WHERE customer_code = ?')
-      .bind(val)
-      .first<{ tx_count: number; net_qty: number; net_amount: number }>();
-    if (!row) return { count: 0, total_qty: 0, total_amount: 0, opening_count: 0 };
-    return {
-      count: row.tx_count,
-      total_qty: row.net_qty,
-      total_amount: row.net_amount,
-      opening_count: 0,
-    };
+  if (params.openingMode && params.openingMode !== 'all' && activeSingle.length === 0) {
+    // Already handled above
   }
 
-  if (kind === 'year' && val === '__OPENING__') {
-    const meta = await db
+  // Single-category 1-row lookup (no openingMode/onlyReturn modifier)
+  if (
+    !params.onlyReturn &&
+    (!params.openingMode || params.openingMode === 'all') &&
+    activeSingle.length === 1
+  ) {
+    const [kind, val] = activeSingle[0];
+
+    if (kind === 'customer') {
+      const row = await db
+        .prepare('SELECT tx_count, net_qty, net_amount FROM customers_summary WHERE customer_code = ?')
+        .bind(val)
+        .first<{ tx_count: number; net_qty: number; net_amount: number }>();
+      if (!row) return { count: 0, total_qty: 0, total_amount: 0, opening_count: 0 };
+      return {
+        count: row.tx_count,
+        total_qty: row.net_qty,
+        total_amount: row.net_amount,
+        opening_count: 0,
+      };
+    }
+
+    if (kind === 'year' && val === '__OPENING__') {
+      const meta = await db
+        .prepare(
+          "SELECT key, value FROM sync_metadata WHERE key IN ('opening_count', 'opening_qty', 'opening_amount')"
+        )
+        .all<{ key: string; value: string }>();
+      const map = new Map((meta.results ?? []).map((r) => [r.key, Number(r.value) || 0]));
+      if (!map.has('opening_qty')) return null;
+      return {
+        count: map.get('opening_count') ?? 0,
+        total_qty: map.get('opening_qty') ?? 0,
+        total_amount: map.get('opening_amount') ?? 0,
+        opening_count: map.get('opening_count') ?? 0,
+      };
+    }
+
+    const opt = await db
       .prepare(
-        "SELECT key, value FROM sync_metadata WHERE key IN ('opening_count', 'opening_qty', 'opening_amount')"
+        'SELECT row_count, total_qty, total_amount FROM filter_options WHERE option_type = ? AND option_value = ?'
       )
-      .all<{ key: string; value: string }>();
-    const map = new Map((meta.results ?? []).map((r) => [r.key, Number(r.value) || 0]));
-    if (!map.has('opening_qty')) return null;
-    return {
-      count: map.get('opening_count') ?? 0,
-      total_qty: map.get('opening_qty') ?? 0,
-      total_amount: map.get('opening_amount') ?? 0,
-      opening_count: map.get('opening_count') ?? 0,
-    };
+      .bind(kind, val)
+      .first<{ row_count: number; total_qty?: number; total_amount?: number }>()
+      .catch(() => null);
+
+    if (opt && !(opt.row_count > 0 && opt.total_qty === 0 && opt.total_amount === 0)) {
+      return {
+        count: opt.row_count,
+        total_qty: opt.total_qty ?? 0,
+        total_amount: opt.total_amount ?? 0,
+        opening_count: 0,
+      };
+    }
   }
 
-  const opt = await db
-    .prepare(
-      'SELECT row_count, total_qty, total_amount FROM filter_options WHERE option_type = ? AND option_value = ?'
-    )
-    .bind(kind, val)
-    .first<{ row_count: number; total_qty?: number; total_amount?: number }>()
-    .catch(() => null);
+  // Multi-filter categorical cube lookup (~10-400 cube rows vs 50k-182k full table scan)
+  if (!params.customer?.trim()) {
+    const cubeClauses: string[] = [];
+    const cubeBindings: unknown[] = [];
 
-  if (!opt || (opt.row_count > 0 && opt.total_qty === 0 && opt.total_amount === 0)) {
-    return null;
+    if (params.salesDivision?.trim()) {
+      cubeClauses.push('sales_division = ?');
+      cubeBindings.push(params.salesDivision.trim());
+    }
+    if (params.salesArea?.trim()) {
+      cubeClauses.push('sales_area = ?');
+      cubeBindings.push(params.salesArea.trim());
+    }
+    if (params.year?.trim()) {
+      if (params.year.trim() === '__OPENING__') {
+        cubeClauses.push('is_opening_balance = 1');
+      } else {
+        cubeClauses.push('year = ?');
+        cubeBindings.push(params.year.trim());
+      }
+    }
+    if (params.docType?.trim()) {
+      cubeClauses.push('doc_type = ?');
+      cubeBindings.push(params.docType.trim());
+    }
+    if (params.material?.trim()) {
+      cubeClauses.push('material_code = ?');
+      cubeBindings.push(params.material.trim());
+    }
+    if (params.onlyReturn) {
+      cubeClauses.push('has_return = 1');
+    }
+    if (params.openingMode === 'opening') {
+      cubeClauses.push('is_opening_balance = 1');
+    } else if (params.openingMode === 'movement') {
+      cubeClauses.push('is_opening_balance = 0');
+    }
+
+    if (cubeClauses.length > 0) {
+      try {
+        const cubeRow = await db
+          .prepare(
+            `SELECT
+               COALESCE(SUM(row_count), 0) AS count,
+               COALESCE(SUM(total_qty), 0) AS total_qty,
+               COALESCE(SUM(total_amount), 0) AS total_amount,
+               COALESCE(SUM(CASE WHEN is_opening_balance = 1 THEN row_count ELSE 0 END), 0) AS opening_count
+             FROM filter_cube
+             WHERE ${cubeClauses.join(' AND ')}`
+          )
+          .bind(...cubeBindings)
+          .first<{
+            count: number;
+            total_qty: number;
+            total_amount: number;
+            opening_count: number;
+          }>();
+        if (cubeRow) {
+          return {
+            count: Number(cubeRow.count ?? 0),
+            total_qty: Number(cubeRow.total_qty ?? 0),
+            total_amount: Number(cubeRow.total_amount ?? 0),
+            opening_count: Number(cubeRow.opening_count ?? 0),
+          };
+        }
+      } catch {
+        // Fallback when filter_cube table is absent
+      }
+    }
   }
 
-  return {
-    count: opt.row_count,
-    total_qty: opt.total_qty ?? 0,
-    total_amount: opt.total_amount ?? 0,
-    opening_count: 0,
-  };
+  return null;
 }
 
 /**

@@ -17,3 +17,4 @@ sync/tmp/
 sync/seed_sql/
 *.sqlite
 *.db
+letter_generator/settings.json
